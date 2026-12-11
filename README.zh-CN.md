@@ -12,7 +12,7 @@
 界面优先使用已支持的 Harness 页面语言，其次使用已支持的浏览器语言，
 最后回退英文。Harness 语言不受支持时，不会挡住浏览器里可用的翻译。
 
-<!-- 截图放在 docs/assets/split-view.png，拍好后取消注释。 -->
+![分屏视图：两个实时会话并排运行](packages/dsh-workspace-split/assets/split-view.png)
 
 ## 它能做什么
 

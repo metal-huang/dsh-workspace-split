@@ -14,7 +14,7 @@ The interface prefers a supported Harness document language, then a supported
 browser language, and falls back to English. An unsupported Harness language
 does not hide a usable browser translation.
 
-<!-- A screenshot lives at docs/assets/split-view.png once captured. -->
+![Split view showing two live sessions side by side](packages/dsh-workspace-split/assets/split-view.png)
 
 ## What it does
 
