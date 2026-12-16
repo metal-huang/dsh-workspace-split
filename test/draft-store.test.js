@@ -1,0 +1,135 @@
+/**
+ * Per-Session draft persistence rules.
+ *
+ * The cell relies on these to restore text after a reload and to leave nothing
+ * behind after a send. Storage is faked here so the empty/throw paths are
+ * exercised without a browser, which is exactly where a naive implementation
+ * (a bare localStorage read) would crash render.
+ */
+
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import {
+  browserStorage,
+  clearDraft,
+  draftKey,
+  loadDraft,
+  saveDraft,
+} from '../packages/dsh-workspace-split/src/draft-store.js'
+
+/** Minimal in-memory Storage: enough of the interface the module touches. */
+function memoryStorage(initial = {}) {
+  const map = new Map(Object.entries(initial))
+  return {
+    map,
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => {
+      map.set(key, String(value))
+    },
+    removeItem: (key) => {
+      map.delete(key)
+    },
+  }
+}
+
+/** Storage whose every access throws, like a denied origin. */
+const throwingStorage = {
+  getItem() {
+    throw new Error('denied')
+  },
+  setItem() {
+    throw new Error('denied')
+  },
+  removeItem() {
+    throw new Error('denied')
+  },
+}
+
+describe('draftKey', () => {
+  it('namespaces the key by Session', () => {
+    assert.equal(draftKey('abc'), 'dsws.draft.abc')
+  })
+
+  it('returns null for a missing Session', () => {
+    for (const value of [undefined, null, '']) assert.equal(draftKey(value), null)
+  })
+})
+
+describe('loadDraft', () => {
+  it('returns an empty string when nothing was saved', () => {
+    assert.equal(loadDraft(memoryStorage(), 'abc'), '')
+  })
+
+  it('seeds back exactly what was saved', () => {
+    const storage = memoryStorage()
+    saveDraft(storage, 'abc', 'hello\nworld')
+    assert.equal(loadDraft(storage, 'abc'), 'hello\nworld')
+  })
+
+  it('isolates Sessions from each other', () => {
+    const storage = memoryStorage()
+    saveDraft(storage, 'a', 'alpha')
+    saveDraft(storage, 'b', 'beta')
+    assert.equal(loadDraft(storage, 'a'), 'alpha')
+    assert.equal(loadDraft(storage, 'b'), 'beta')
+    assert.equal(loadDraft(storage, 'c'), '')
+  })
+
+  it('degrades to empty string when storage is absent or throws', () => {
+    assert.equal(loadDraft(undefined, 'abc'), '')
+    assert.equal(loadDraft(null, 'abc'), '')
+    assert.equal(loadDraft(throwingStorage, 'abc'), '')
+  })
+})
+
+describe('saveDraft', () => {
+  it('writes a non-empty draft', () => {
+    const storage = memoryStorage()
+    assert.equal(saveDraft(storage, 'abc', 'draft'), true)
+    assert.equal(storage.map.get('dsws.draft.abc'), 'draft')
+  })
+
+  it('deletes the key for an empty draft, the send-clears case', () => {
+    const storage = memoryStorage()
+    saveDraft(storage, 'abc', 'draft')
+    saveDraft(storage, 'abc', '')
+    assert.equal(storage.map.has('dsws.draft.abc'), false)
+    assert.equal(loadDraft(storage, 'abc'), '')
+  })
+
+  it('deletes the key for a whitespace-only draft too', () => {
+    const storage = memoryStorage()
+    saveDraft(storage, 'abc', 'draft')
+    saveDraft(storage, 'abc', '   \n  ')
+    assert.equal(storage.map.has('dsws.draft.abc'), false)
+  })
+
+  it('swallows a throwing storage instead of raising', () => {
+    assert.equal(saveDraft(throwingStorage, 'abc', 'x'), false)
+    assert.equal(saveDraft(undefined, 'abc', 'x'), false)
+    assert.equal(saveDraft(memoryStorage(), 'abc', 42), false)
+  })
+})
+
+describe('clearDraft', () => {
+  it('removes one Session without touching another', () => {
+    const storage = memoryStorage()
+    saveDraft(storage, 'a', 'alpha')
+    saveDraft(storage, 'b', 'beta')
+    assert.equal(clearDraft(storage, 'a'), true)
+    assert.equal(storage.map.has('dsws.draft.a'), false)
+    assert.equal(loadDraft(storage, 'b'), 'beta')
+  })
+
+  it('is safe when storage is absent or throws', () => {
+    assert.equal(clearDraft(undefined, 'a'), false)
+    assert.equal(clearDraft(throwingStorage, 'a'), false)
+  })
+})
+
+describe('browserStorage', () => {
+  it('returns undefined outside a browser', () => {
+    assert.equal(browserStorage(), undefined)
+  })
+})

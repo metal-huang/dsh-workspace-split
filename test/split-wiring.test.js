@@ -106,6 +106,18 @@ const WIRING = [
   // Picking a grid from the sidebar picker opens the split view when it is
   // closed; dropping the toggle leaves the choice applying to a hidden panel.
   'if (window.__dswsInSplit !== true) {',
+  // Main-draft mirror + per-Session draft persistence: the optional
+  // `conversation` service is threaded as a prop (never injected), the cell
+  // subscribes to the main draft, and push (cell -> main) goes through
+  // requestDraftInitialization (never setDraft). Deleting any one line silently
+  // disables the feature while the pure-module tests stay green.
+  'const getConversation = props.__getConversation',
+  '__getConversation: getConversation',
+  'getConversation: props.getConversation',
+  'onText: updateText',
+  'requestDraftInitialization?.(binding, {',
+  // Pull (main -> cell) writes only the local draft via updateText.
+  'const pullToCell = useCallback(',
 ]
 
 describe('split-cell wiring', () => {

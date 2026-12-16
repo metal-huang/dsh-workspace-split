@@ -603,6 +603,98 @@ describe('split composer parity (headless DSH)', { skip }, () => {
     assert.equal(result.title, 'Long session title')
   })
 
+  it('offers pull (main->cell) or push (cell->main) but never both', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const mk = () => { const d = document.createElement('div'); document.body.append(d); return d }
+        let pulls = 0
+        let pushes = 0
+
+        // A: main non-empty and different -> pull (main -> cell).
+        const pullRoot = mk()
+        window.__dswsTest.render('mirror', pullRoot, {
+          mainDraft: 'hello from the main input',
+          cellDraft: 'a different cell draft',
+          onPull: () => { pulls += 1 },
+          onPush: () => { pushes += 1 },
+          blocked: '',
+        })
+        await new Promise((done) => setTimeout(done, 80))
+        const pullBar = pullRoot.querySelector('[data-dsws-mirror]')
+        const pullAction = pullBar?.getAttribute('data-dsws-mirror') ?? ''
+        const pullLabel = pullBar?.innerText ?? ''
+        const pullBtn = pullBar?.querySelector('button')
+        const pullBtnText = pullBtn?.innerText ?? ''
+        if (pullBtn) pullBtn.click()
+        await new Promise((done) => setTimeout(done, 10))
+
+        // B: main empty and cell non-empty -> push (cell -> main).
+        const pushRoot = mk()
+        window.__dswsTest.render('mirror', pushRoot, {
+          mainDraft: '',
+          cellDraft: 'cell-only draft',
+          onPull: () => { pulls += 100 },
+          onPush: () => { pushes += 1 },
+          blocked: '',
+        })
+        await new Promise((done) => setTimeout(done, 80))
+        const pushBar = pushRoot.querySelector('[data-dsws-mirror]')
+        const pushAction = pushBar?.getAttribute('data-dsws-mirror') ?? ''
+        const pushBtn = pushBar?.querySelector('button')
+        const pushBtnText = pushBtn?.innerText ?? ''
+        if (pushBtn) pushBtn.click()
+        await new Promise((done) => setTimeout(done, 10))
+
+        // Hidden: identical non-empty, and both empty.
+        const sameRoot = mk()
+        window.__dswsTest.render('mirror', sameRoot, {
+          mainDraft: 'same text', cellDraft: 'same text', onPull: () => {}, onPush: () => {}, blocked: '',
+        })
+        const emptyRoot = mk()
+        window.__dswsTest.render('mirror', emptyRoot, {
+          mainDraft: '', cellDraft: '', onPull: () => {}, onPush: () => {}, blocked: '',
+        })
+        // Blocked notice renders on a push row, never on a pull row.
+        const blockedRoot = mk()
+        window.__dswsTest.render('mirror', blockedRoot, {
+          mainDraft: '', cellDraft: 'cell text', onPull: () => {}, onPush: () => {},
+          blocked: '主输入框已有内容，未导入',
+        })
+        const pullBlockedRoot = mk()
+        window.__dswsTest.render('mirror', pullBlockedRoot, {
+          mainDraft: 'main text', cellDraft: 'cell text', onPull: () => {}, onPush: () => {},
+          blocked: '主输入框已有内容，未导入',
+        })
+        await new Promise((done) => setTimeout(done, 80))
+
+        return {
+          pullAction, pullLabel, pullBtnText,
+          pushAction, pushBtnText,
+          pulls, pushes,
+          hiddenSame: sameRoot.querySelector('[data-dsws-mirror]') === null,
+          hiddenEmpty: emptyRoot.querySelector('[data-dsws-mirror]') === null,
+          blockedText: blockedRoot.querySelector('[data-dsws-mirror]')?.innerText ?? '',
+          pullBlockedStatus: pullBlockedRoot.querySelector('[role="status"]') !== null,
+        }
+      })()`,
+    )
+    assert.equal(result.pullAction, 'pull')
+    assert.ok(
+      result.pullLabel.includes('hello from the main input'),
+      'pull label previews main draft',
+    )
+    assert.equal(result.pullBtnText, '带入格子')
+    assert.equal(result.pushAction, 'push')
+    assert.equal(result.pushBtnText, '送到主框')
+    assert.equal(result.pulls, 1, 'only the pull button fired onPull')
+    assert.equal(result.pushes, 1, 'only the push button fired onPush')
+    assert.equal(result.hiddenSame, true, 'identical drafts hide the row')
+    assert.equal(result.hiddenEmpty, true, 'both empty hides the row')
+    assert.ok(result.blockedText.includes('未导入'), 'the blocked notice renders')
+    assert.equal(result.pullBlockedStatus, false, 'a push notice does not show on a pull row')
+  })
+
   it('scales the header by tile width but not by a manual zoom override', async () => {
     const result = await evaluate(
       page,

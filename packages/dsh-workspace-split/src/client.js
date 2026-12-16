@@ -107,6 +107,10 @@ import { nativeSyncTarget } from './native-context.js'
 // ---------- completion unread ----------
 import { acknowledgeUnread } from './unread.js'
 
+// ---------- per-Session draft persistence + main-draft mirror ----------
+import { browserStorage, clearDraft, loadDraft, saveDraft } from './draft-store.js'
+import { cellContainsMain, mirrorAction, previewDraft, pushOutcomeMessageKey } from './mirror.js'
+
 // ---------- limits ----------
 // One screen holds ten cells at most by default. Six fit comfortably; each
 // extra tile retains another live Session, so seven to ten ask for a
@@ -4144,16 +4148,267 @@ function PendingSeat(props) {
   return h(QuestionCard, { key: interactionKey(pending), pending, t })
 }
 
+// ---------- single cell: main-draft mirror + per-Session draft persistence ----------
+
+// A draft is saved shortly after typing stops; the delay keeps keystrokes from
+// hitting localStorage on every character while still surviving a quick reload.
+const DRAFT_SAVE_DEBOUNCE_MS = 250
+
+/**
+ * Resolve the per-Session input facade from the optional conversation service.
+ *
+ * `conversation` is a public DSH service but is not taken as a hard inject: a
+ * missing member would leave the whole plugin silently PENDING, so it is read
+ * through `ctx.get` on every call (never cached at apply time). Every step can
+ * fail — no service, no scope, an unretained Session — so the chain is guarded
+ * and collapses to undefined, which hides the mirror instead of throwing.
+ * @param getConversation - optional-service reader from apply().
+ * @param sessions - the injected sessions service.
+ * @param sessionId - the cell's Session identity.
+ * @returns the SessionInput facade, or undefined when unavailable.
+ */
+function resolveSessionInput(getConversation, sessions, sessionId) {
+  try {
+    const conversation = getConversation?.()
+    if (typeof conversation?.input?.for !== 'function') return undefined
+    const scope = sessions?.scope?.(sessionId)
+    if (scope === undefined || scope === null) return undefined
+    return conversation.input.for(scope)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Live plain-text draft of the main composer for one Session.
+ *
+ * Subscribes to the facade's `state` store and reads `state.draft`. When the
+ * facade cannot be resolved — service absent, Session not retained yet, a scope
+ * lookup that throws — it resolves to '' so the mirror row simply stays hidden.
+ * Resolved in an effect rather than during render: `input.for` may create the
+ * per-Session shell, a side effect that belongs after paint.
+ * @param getConversation - optional-service reader from apply().
+ * @param sessions - the injected sessions service.
+ * @param sessionId - the cell's Session identity.
+ * @param ready - whether this cell is bound to a retained Session.
+ * @returns the main draft text, or ''.
+ */
+function useMainDraftMirror(getConversation, sessions, sessionId, ready) {
+  const [input, setInput] = useState(null)
+  useEffect(() => {
+    const resolved =
+      ready && sessionId ? resolveSessionInput(getConversation, sessions, sessionId) : null
+    setInput(resolved ?? null)
+  }, [getConversation, sessions, sessionId, ready])
+  const subscribe = useCallback(
+    (cb) => {
+      if (typeof input?.state?.subscribe !== 'function') return () => {}
+      try {
+        return input.state.subscribe(cb)
+      } catch {
+        return () => {}
+      }
+    },
+    [input],
+  )
+  const snapshot = useCallback(() => {
+    try {
+      const draft = input?.state?.getSnapshot?.()?.draft
+      return typeof draft === 'string' ? draft : ''
+    } catch {
+      return ''
+    }
+  }, [input])
+  return useSyncExternalStore(subscribe, snapshot)
+}
+
+const mirrorStyles = {
+  bar: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 8,
+    padding: '3px 10px',
+    fontSize: 12,
+    lineHeight: '18px',
+    color: 'var(--dsw-alias-label-secondary, #888)',
+    borderTop: '1px solid var(--dsw-alias-line-weak, rgba(127,127,127,0.2))',
+    background: 'var(--dsw-alias-bg-secondary, rgba(127,127,127,0.06))',
+  },
+  label: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  button: {
+    flex: 'none',
+    border: '1px solid var(--dsw-alias-line-strong, rgba(127,127,127,0.35))',
+    borderRadius: 6,
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    padding: '1px 8px',
+  },
+  blocked: { flex: 'none', color: 'var(--dsw-alias-label-caption, #999)' },
+}
+
+/**
+ * Action row above a cell's composer, offering exactly one transfer:
+ *
+ * - main draft non-empty and different -> `pull`: copy the main text into the
+ *   cell's local draft (main prefills an empty cell, or is appended after a
+ *   blank line when the cell already has text; both sides keep their content).
+ * - main draft empty and cell non-empty -> `push`: send the cell text to the
+ *   main composer, which adopts it only while its input is empty.
+ *
+ * The two conditions are mutually exclusive, so at most one button shows. The
+ * read side is only the plain-text projection; a pull never writes to the main
+ * composer and a push never uses setDraft.
+ * @param props - mainDraft, cellDraft, onPull, onPush, and an optional blocked notice.
+ */
+function DraftMirrorBar(props) {
+  const { mainDraft, cellDraft, onPull, onPush, blocked } = props
+  const action = mirrorAction(mainDraft, cellDraft)
+  if (action === null) return null
+  const pull = action === 'pull'
+  const source = pull ? mainDraft : cellDraft
+  return h(
+    'div',
+    { style: mirrorStyles.bar, 'data-dsws-mirror': action },
+    h(
+      'span',
+      { style: mirrorStyles.label, title: source },
+      t(pull ? 'composer.mirror.label' : 'composer.mirror.pushLabel', {
+        preview: previewDraft(source),
+      }),
+    ),
+    h(
+      'button',
+      {
+        type: 'button',
+        style: { ...mirrorStyles.button, cursor: 'pointer' },
+        'data-dsws-mirror-action': action,
+        onClick: pull ? onPull : onPush,
+      },
+      t(pull ? 'composer.mirror.pull' : 'composer.mirror.push'),
+    ),
+    !pull && blocked !== ''
+      ? h('span', { style: mirrorStyles.blocked, role: 'status' }, blocked)
+      : null,
+  )
+}
+
 // ---------- single cell: live session events + input ----------
 function CellView(props) {
-  const { sessions, sessionId, fileUpload, remote, readBusyEnter, active, stopSequenceMs } = props
+  const {
+    sessions,
+    sessionId,
+    fileUpload,
+    remote,
+    readBusyEnter,
+    active,
+    stopSequenceMs,
+    getConversation,
+  } = props
   const [binding, setBinding] = useState(null)
   const [error, setError] = useState(null)
   const [inputText, setInputText] = useState('')
+  const [mirrorNotice, setMirrorNotice] = useState('')
   const [retry, setRetry] = useState(0)
   const refRef = useRef(null)
   const openTimerRef = useRef(null)
   const bodyRef = useRef(null)
+
+  // Per-Session draft persistence. The text lives in this component, but the
+  // component is reused when a tile is rebound, so the saved draft is keyed by
+  // Session and reloaded whenever the Session changes: the previous Session's
+  // text never leaks into the next, and a reload restores what was typed.
+  const draftStorage = useMemo(() => browserStorage(), [])
+  const saveTimerRef = useRef(null)
+  const pendingSaveRef = useRef(null)
+  const flushDraft = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+    const pending = pendingSaveRef.current
+    pendingSaveRef.current = null
+    if (pending !== null) saveDraft(draftStorage, pending.sessionId, pending.text)
+  }, [draftStorage])
+  useEffect(() => {
+    setInputText(sessionId ? loadDraft(draftStorage, sessionId) : '')
+    setMirrorNotice('')
+    return flushDraft
+  }, [sessionId, draftStorage, flushDraft])
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    // Flush the debounced save when the page hides or unloads, so a refresh
+    // inside the debounce window still keeps the last keystrokes.
+    const flush = () => flushDraft()
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', flush)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', flush)
+      flushDraft()
+    }
+  }, [flushDraft])
+  const updateText = useCallback(
+    (next) => {
+      setInputText(next)
+      setMirrorNotice('')
+      if (!sessionId) return
+      pendingSaveRef.current = { sessionId, text: next }
+      if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = setTimeout(() => {
+        saveTimerRef.current = null
+        flushDraft()
+      }, DRAFT_SAVE_DEBOUNCE_MS)
+    },
+    [sessionId, flushDraft],
+  )
+
+  // Main-composer mirror: the plain-text draft the native composer holds for
+  // this Session, read live and only when this cell is bound to a retained one.
+  const mainDraft = useMainDraftMirror(getConversation, sessions, sessionId, binding !== null)
+  // A: main -> cell. Copies the main projection into the cell's local draft and
+  // persists it; an empty cell is filled, a non-empty one gets a blank line then
+  // the main text, so neither side loses anything. Never touches the main input.
+  // Idempotent: if the cell already carries the main text as a whole segment, a
+  // repeat click (or a stale button) appends nothing.
+  const pullToCell = useCallback(() => {
+    if (mainDraft.trim() === '' || cellContainsMain(inputText, mainDraft)) return
+    const prefix = inputText.trim() === '' ? '' : `${inputText}\n\n`
+    setMirrorNotice('')
+    updateText(`${prefix}${mainDraft}`)
+  }, [mainDraft, inputText, updateText])
+  // B: cell -> main. Asks the main input to adopt our text; it applies only when
+  // the main draft (and attachments) are empty, so it can never clobber a draft.
+  // The three failure modes get distinct copy: unavailable service, main already
+  // has content, and a busy/blocked input.
+  const pushToMain = useCallback(() => {
+    if (binding === null || inputText.trim() === '') return
+    let result
+    try {
+      const conversation = getConversation?.()
+      result = conversation?.input?.requestDraftInitialization?.(binding, {
+        prompt: inputText,
+        whenDraftExists: 'keep',
+      })
+    } catch {
+      result = undefined
+    }
+    const failureKey = pushOutcomeMessageKey(result)
+    if (failureKey === null) {
+      // The main input adopted our text; the cell no longer needs a copy.
+      setMirrorNotice('')
+      updateText('')
+      clearDraft(draftStorage, sessionId)
+    } else {
+      setMirrorNotice(t(failureKey))
+    }
+  }, [binding, inputText, getConversation, updateText, draftStorage, sessionId])
 
   // Wait until the session appears in the host catalog before retaining.
   const catalogSubscribe = useCallback((cb) => sessions.list.subscribe(cb), [sessions])
@@ -4396,16 +4651,23 @@ function CellView(props) {
       ),
     ),
     // Image previews need the Composer's unmount hook, so the images live there;
-    // the typed text stays in this cell's state because the old bar kept it
-    // across a session switch on the same tile.
+    // the typed text stays in this cell's state, now keyed by Session so a rebind
+    // restores the right draft instead of carrying the previous one over.
     h(QueueDock, { items: queueItems, session: binding.session }),
+    h(DraftMirrorBar, {
+      mainDraft,
+      cellDraft: inputText,
+      onPull: pullToCell,
+      onPush: pushToMain,
+      blocked: mirrorNotice,
+    }),
     h(PendingSeat, {
       pending,
       t,
       composer: h(Composer, {
         session: binding.session,
         text: inputText,
-        onText: setInputText,
+        onText: updateText,
         running,
         active,
         stoppable,
@@ -5134,6 +5396,7 @@ function SplitMain(props) {
   const keepSplit = props.__keepSplit
   const remote = props.__remote
   const readBusyEnter = props.__readBusyEnter
+  const getConversation = props.__getConversation
   const stopSequenceMs = props.__stopSequenceMs ?? 500
   const subscribe = useCallback((cb) => sessions.list.subscribe(cb), [sessions])
   const getSnapshot = useCallback(() => sessions.list.getSnapshot(), [sessions])
@@ -5545,6 +5808,7 @@ function SplitMain(props) {
         uiSession,
         remote,
         readBusyEnter,
+        getConversation,
         sessionItems: items,
         pickable,
         workspaceItems,
@@ -5986,9 +6250,9 @@ function SplitCell(props) {
             sessions,
             sessionId: sid,
             fileUpload,
-            uiSession,
             remote,
             readBusyEnter: props.readBusyEnter,
+            getConversation: props.getConversation,
             active,
             stopSequenceMs,
           }),
@@ -6347,6 +6611,16 @@ export function apply(ctx) {
   }
   const stopSequenceMs = ctx.shortcuts.stopSequenceMs
   const remoteRef = ctx.remote
+  // Optional public service, read lazily per call: never cached here and never
+  // added to `inject` (a missing inject member would silently stall the plugin).
+  // A throw or absence degrades to undefined, which hides the cell mirror.
+  const getConversation = () => {
+    try {
+      return ctx.get('conversation')
+    } catch {
+      return undefined
+    }
+  }
   // The split composer must follow the same Host preference as the main one.
   // Read it per send rather than snapshotting it at mount: a settings change
   // applies to the next send without reloading the page.
@@ -6375,6 +6649,7 @@ export function apply(ctx) {
             __stopSequenceMs: stopSequenceMs,
             __remote: remoteRef,
             __readBusyEnter: readBusyEnter,
+            __getConversation: getConversation,
           }),
         )
       },
@@ -6424,6 +6699,7 @@ if (
     zoom: ZoomProbe,
     image: UserImageThumb,
     drafts: DraftImageStrip,
+    mirror: DraftMirrorBar,
     picker: SessionPicker,
     empty: EmptyCell,
     creationError: CreationNotice,
