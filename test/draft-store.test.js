@@ -12,6 +12,7 @@ import { describe, it } from 'node:test'
 
 import {
   browserStorage,
+  captureDraftRevision,
   clearDraft,
   clearDraftIfRevision,
   draftKey,
@@ -214,6 +215,33 @@ describe('in-tab draft revision sync', () => {
     assert.ok(freshRev > oldRev)
     assert.equal(clearDraftIfRevision(storage, 's-prune', oldRev), false)
     assert.equal(readLiveDraft(storage, 's-prune'), 'fresh')
+    resetDraftSync()
+  })
+
+  it('prevents an unedited disk-restored send from colliding with 0 after pruneDraftSync', () => {
+    resetDraftSync()
+    const storage = memoryStorage()
+    saveDraft(storage, 'A', 'old')
+    assert.equal(readLiveDraft(storage, 'A'), 'old')
+    assert.equal(draftRevision('A'), 0)
+
+    // Sending an unedited disk draft captures a positive revision token.
+    const captured = captureDraftRevision('A')
+    assert.ok(captured > 0)
+    assert.equal(captureDraftRevision('A'), captured)
+
+    // A sibling tile writes 'fresh' and persists it, then pruneDraftSync drops
+    // the in-tab revision entry for 'A'.
+    const freshRev = notifyDraft('A', 'fresh')
+    assert.equal(saveDraftIfCurrent(storage, 'A', 'fresh', freshRev), true)
+    pruneDraftSync(new Set(['A']), new Set(['A']))
+    assert.equal(draftRevision('A'), 0)
+
+    // Neither the captured revision nor a raw 0 may clear the persisted 'fresh' draft.
+    assert.equal(clearDraftIfRevision(storage, 'A', captured), false)
+    assert.equal(clearDraftIfRevision(storage, 'A', 0), false)
+    assert.equal(clearDraftIfRevision(storage, 'A', undefined), false)
+    assert.equal(loadDraft(storage, 'A'), 'fresh')
     resetDraftSync()
   })
 })

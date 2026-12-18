@@ -123,6 +123,21 @@ export function draftRevision(sessionId) {
 }
 
 /**
+ * Capture a positive revision token for `sessionId` before an async send or
+ * push. When a draft was loaded from storage without in-tab edits yet, mint a
+ * fresh positive revision so a later `pruneDraftSync` cannot collide with `0`.
+ */
+export function captureDraftRevision(sessionId) {
+  const id = validSessionId(sessionId)
+  if (id === null) return 0
+  const existing = revisions.get(id)
+  if (existing !== undefined) return existing
+  const rev = nextRev()
+  revisions.set(id, rev)
+  return rev
+}
+
+/**
  * Subscribe to in-tab draft updates for one Session.
  * @param sessionId - Session identity.
  * @param listener - invoked with `{ text, rev }` whenever the draft changes.
@@ -199,7 +214,7 @@ export function saveDraftIfCurrent(storage, sessionId, text, rev) {
 export function clearDraftIfRevision(storage, sessionId, expectedRev) {
   const id = validSessionId(sessionId)
   if (id === null) return false
-  if (expectedRev !== undefined && draftRevision(id) !== expectedRev) return false
+  if (!(expectedRev > 0) || revisions.get(id) !== expectedRev) return false
   const rev = nextRev()
   revisions.set(id, rev)
   pendingInTab.delete(id)

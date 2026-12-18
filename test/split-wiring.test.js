@@ -126,6 +126,8 @@ const WIRING = [
   'latestSessionRef.current = null',
   'disabled: sending,',
   'clearDraftIfRevision(draftStorage, sessionId, expectedRev)',
+  'const readDraftRevision = useCallback(() => captureDraftRevision(sessionId), [sessionId])',
+  'clearSentDraft(captureDraftRevision(sessionId))',
   'saveDraftIfCurrent(draftStorage, pending.sessionId, pending.text, pending.rev)',
   'const unsubscribe = subscribeDraft(sessionId, ({ text }) => {',
   'if (!aliveRef.current) return setSending(next) onSendingChange?.(next)',

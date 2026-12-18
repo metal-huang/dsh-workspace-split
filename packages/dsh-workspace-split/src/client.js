@@ -110,8 +110,8 @@ import { acknowledgeUnread } from './unread.js'
 // ---------- per-Session draft persistence + main-draft mirror ----------
 import {
   browserStorage,
+  captureDraftRevision,
   clearDraftIfRevision,
-  draftRevision,
   notifyDraft,
   pruneDraftSync,
   readLiveDraft,
@@ -4450,7 +4450,7 @@ function CellView(props) {
     },
     [sessionId, flushDraft],
   )
-  const readDraftRevision = useCallback(() => draftRevision(sessionId), [sessionId])
+  const readDraftRevision = useCallback(() => captureDraftRevision(sessionId), [sessionId])
   const clearSentDraft = useCallback(
     (expectedRev) => {
       if (!sessionId) return true
@@ -4512,7 +4512,7 @@ function CellView(props) {
     const failureKey = pushOutcomeMessageKey(result)
     if (failureKey === null) {
       // The main input adopted our text; the cell no longer needs a copy.
-      clearSentDraft(draftRevision(sessionId))
+      clearSentDraft(captureDraftRevision(sessionId))
       setMirrorNotice('')
     } else {
       setMirrorNotice(t(failureKey))
