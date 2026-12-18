@@ -53,6 +53,27 @@ import { interactionKey, pendingOf } from './pending.js'
 import { createSessionStatusGetter, createSessionStatusStore } from './session-status.js'
 import { ApprovalCard, QuestionCard } from './pending-ui.js'
 
+// ---------- review mode ----------
+import {
+  canCommitChatCreation,
+  canMutateLayout,
+  computeRenderCells,
+  createReviewState,
+  pruneArchived as pruneReviewArchived,
+  reconcile as reconcileReview,
+  resize as resizeReview,
+  slotKeyOf,
+  touch as touchReview,
+} from './review-queue.js'
+import {
+  createSessionDraftCache,
+  partitionDraftFiles,
+  sameArrayItems,
+  syncReadyFiles,
+} from './cell-draft-cache.js'
+
+const sessionDraftCache = createSessionDraftCache()
+
 // ---------- composer seats ----------
 import { ModelControl, PermissionControl } from './composer-controls-ui.js'
 import { MentionPopup, useMentionPicker } from './mention-ui.js'
@@ -321,7 +342,9 @@ const geometryListeners = new Set()
 function getGeometry() {
   if (geometrySnapshot === null) {
     const start = savedGeometry(loadLayout())
-    geometrySnapshot = fitGeometry(start.rows, start.cols, limitsSnapshot.maxCells)
+    geometrySnapshot = canMutateLayout(getMode())
+      ? fitGeometry(start.rows, start.cols, limitsSnapshot.maxCells)
+      : start
   }
   return geometrySnapshot
 }
@@ -337,6 +360,9 @@ function subscribeGeometry(listener) {
  * @param nextCols - requested column count.
  */
 function updateGeometry(nextRows, nextCols) {
+  // Review mode locks the saved display layout; reject geometry writes here as
+  // well as at the picker UI so no caller can reshape or persist while locked.
+  if (!canMutateLayout(getMode())) return
   const next = fitGeometry(nextRows, nextCols, limitsSnapshot.maxCells)
   const prev = getGeometry()
   if (next.rows === prev.rows && next.cols === prev.cols) return
@@ -350,6 +376,10 @@ function updateGeometry(nextRows, nextCols) {
 
 /** Refit the shared geometry after the cap moves. */
 function refitGeometry() {
+  // Review mode freezes the display layout: lowering maxCells in Settings while
+  // reviewing must not shrink or overwrite the locked grid; exiting review mode
+  // calls refitGeometry() so any lower cap settles cleanly then.
+  if (!canMutateLayout(getMode())) return
   const prev = getGeometry()
   const fitted = fitGeometry(prev.rows, prev.cols, limitsSnapshot.maxCells)
   if (fitted.rows === prev.rows && fitted.cols === prev.cols) return
@@ -364,6 +394,59 @@ function updateLimits(patch) {
   } catch {}
   refitGeometry()
   for (const listener of limitListeners) listener()
+}
+
+// Display vs review mode lives above the panel like geometry does: the sidebar
+// control owns the toggle while the split panel only exists when open. It is
+// persisted in the layout blob so a reload keeps the reader's choice, but the
+// review occupancy itself is derived at render time and never saved.
+let modeSnapshot = null
+const modeListeners = new Set()
+
+/** Read the persisted mode, defaulting to display for older layouts. */
+function getMode() {
+  if (modeSnapshot === null) {
+    modeSnapshot = loadLayout()?.mode === 'review' ? 'review' : 'display'
+  }
+  return modeSnapshot
+}
+
+function subscribeMode(listener) {
+  modeListeners.add(listener)
+  return () => modeListeners.delete(listener)
+}
+
+/**
+ * Switch mode everywhere it is read.
+ * @param next - `'display'` or `'review'`; anything else falls back to display.
+ */
+function updateMode(next) {
+  const normalized = next === 'review' ? 'review' : 'display'
+  if (normalized === getMode()) return
+  modeSnapshot = normalized
+  const saved = loadLayout() ?? {}
+  if (normalized === 'display') {
+    // Re-apply any maxCells cap lowered during review mode once unlocked.
+    refitGeometry()
+    const geo = getGeometry()
+    saveLayout({ ...saved, rows: geo.rows, cols: geo.cols, mode: normalized })
+  } else {
+    saveLayout({ ...saved, mode: normalized })
+  }
+  for (const listener of modeListeners) listener()
+}
+
+/** Whether a keydown is the panel-scoped Ctrl+Shift+M mode toggle. */
+function isModeToggleKey(event) {
+  if (event.defaultPrevented) return false
+  if (event.repeat) return false
+  if (event.isComposing) return false
+  if (!event.ctrlKey) return false
+  if (!event.shiftKey) return false
+  if (event.altKey) return false
+  if (event.metaKey) return false
+  if (event.key === 'M') return true
+  return event.key === 'm'
 }
 
 /**
@@ -1304,6 +1387,23 @@ const GUTTER_STYLES = `
 `
 
 /**
+ * Mode switch chrome: two compact text buttons beside the split icon.
+ *
+ * Hidden in the collapsed rail, which only has room for icons; the persisted
+ * mode and the keyboard shortcut still work there. `data-active` is the only
+ * state hook, so the active button is styled without per-render colour math.
+ */
+const MODE_STYLES = `
+.dsws-control-cluster{display:inline-flex;align-items:center;gap:2px;margin-left:auto;margin-right:4px;z-index:1}
+.dsws-control-cluster .dsws-icon-btn{margin-left:0;margin-right:0;z-index:auto}
+.dsws-mode-group{display:inline-flex;align-items:center;gap:2px;flex:none}
+.dsws-mode-btn{font:inherit;font-size:11px;line-height:1;padding:4px 6px;border:0.5px solid var(--dsw-alias-border-l2,#555);border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-secondary,#999);cursor:pointer}
+.dsws-mode-btn[data-active='true']{background:var(--dsw-alias-state-business-primary,#4a9eff);border-color:transparent;color:#fff}
+[data-sidebar-collapsed="true"] .dsws-control-cluster{margin-left:0;margin-right:0}
+[data-sidebar-collapsed="true"] .dsws-mode-group{display:none}
+`
+
+/**
  * Install the stylesheet that places the sidebar control.
  *
  * Horizontal placement depends on the shell's own `data-sidebar-collapsed`
@@ -1317,7 +1417,7 @@ function installSplitStyles() {
   if (existing !== null) return () => {}
   const style = document.createElement('style')
   style.id = SPLIT_STYLE_ID
-  style.textContent = `${SIDEBAR_STYLES}\n${TRANSCRIPT_STYLES}\n${PANEL_CORNER_STYLES}\n${GUTTER_STYLES}`
+  style.textContent = `${SIDEBAR_STYLES}\n${TRANSCRIPT_STYLES}\n${PANEL_CORNER_STYLES}\n${GUTTER_STYLES}\n${MODE_STYLES}`
   document.head.append(style)
   return () => style.remove()
 }
@@ -1385,18 +1485,100 @@ function useAccountRowAlignment(ref) {
 }
 
 /**
+ * Display / review toggle shown beside the split icon.
+ *
+ * Its own component so the browser fixture can render just these two buttons
+ * without the sidebar shell. Choosing review opens the split view if it is
+ * closed (the mode is only visible there); choosing display leaves it as is.
+ */
+function ModeSwitch() {
+  const mode = useSyncExternalStore(subscribeMode, getMode)
+  const choose = (next, open) => {
+    updateMode(next)
+    if (open && !window.__dswsInSplit) {
+      try {
+        window.__dswsToggle?.()
+      } catch (_e) {}
+    }
+  }
+  const button = (value, labelKey, open) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        className: 'dsws-mode-btn',
+        'data-active': mode === value,
+        'aria-pressed': mode === value,
+        onClick: () => choose(value, open),
+      },
+      t(labelKey),
+    )
+  return h(
+    'div',
+    { className: 'dsws-mode-group', role: 'group', 'aria-label': t('mode.group.aria') },
+    button('display', 'mode.display', false),
+    button('review', 'mode.review', true),
+  )
+}
+
+/**
+ * Review-mode banner: a thin overlay strip telling the reader why the grid no
+ * longer accepts drag / new chat / rebind, so a locked layout does not look
+ * broken. Absolute + `pointer-events: none`: it paints over the top of the grid
+ * without taking a track or intercepting clicks, so cells stay usable.
+ * @returns the banner element.
+ */
+function ReviewBanner() {
+  return h(
+    'div',
+    {
+      role: 'status',
+      'aria-live': 'polite',
+      'data-dsws-review-banner': 'true',
+      style: {
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        right: 0,
+        zIndex: 2,
+        pointerEvents: 'none',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '3px 10px',
+        fontSize: 12,
+        lineHeight: '18px',
+        textAlign: 'center',
+        color: 'var(--dsw-alias-label-secondary, #888)',
+        background: 'var(--dsw-alias-bg-layer-1, rgba(36,36,36,.92))',
+        borderBottom: '0.5px solid var(--dsw-alias-border-l3, #444)',
+      },
+    },
+    t('mode.review.banner'),
+  )
+}
+
+/**
  * Sidebar footer control: toggle, grid picker, and its hover hint.
  * @param props - `maxCells` and `confirmCells` from the live limits snapshot.
  */
 function SidebarSplitControl(props) {
   const { maxCells, confirmCells } = props
   const geometry = useSyncExternalStore(subscribeGeometry, getGeometry)
+  const mode = useSyncExternalStore(subscribeMode, getMode)
+  const locked = mode === 'review'
   const [hover, setHover] = useState(false)
   const [tip, setTip] = useState(null)
   const [pickOpen, setPickOpen] = useState(false)
   const [anchorPos, setAnchorPos] = useState(null)
-  const buttonRef = useRef(null)
-  useAccountRowAlignment(buttonRef)
+  // Entering review mode locks the grid shape, so dismiss any open picker.
+  useEffect(() => {
+    if (locked) setPickOpen(false)
+  }, [locked])
+  // Align the whole cluster (split icon + mode buttons) on the account row, not
+  // just the icon: the mode buttons sit beside it and must move together.
+  const clusterRef = useRef(null)
+  useAccountRowAlignment(clusterRef)
 
   // Everything below reads the box off the event's own node: a ref on a slot
   // entry can stay empty while the element is already laid out.
@@ -1421,33 +1603,38 @@ function SidebarSplitControl(props) {
     React.Fragment,
     null,
     h(
-      'button',
-      {
-        type: 'button',
-        ref: buttonRef,
-        className: 'dsws-icon-btn',
-        'aria-label': SIDEBAR_CONTROL_HINT,
-        'aria-haspopup': 'dialog',
-        'aria-expanded': pickOpen,
-        style: splitControlStyles.button(hover),
-        onMouseEnter: showTip,
-        onMouseLeave: hideTip,
-        onFocus: showTip,
-        onBlur: hideTip,
-        onClick: () => {
-          try {
-            window.__dswsToggle?.()
-          } catch (_e) {}
+      'span',
+      { ref: clusterRef, className: 'dsws-control-cluster' },
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsws-icon-btn',
+          'aria-label': SIDEBAR_CONTROL_HINT,
+          'aria-haspopup': locked ? undefined : 'dialog',
+          'aria-expanded': locked ? false : pickOpen,
+          style: splitControlStyles.button(hover),
+          onMouseEnter: showTip,
+          onMouseLeave: hideTip,
+          onFocus: showTip,
+          onBlur: hideTip,
+          onClick: () => {
+            try {
+              window.__dswsToggle?.()
+            } catch (_e) {}
+          },
+          onContextMenu: (e) => {
+            // Right click opens the picker; the browser menu would hide it.
+            e.preventDefault()
+            e.stopPropagation()
+            if (locked) return
+            setAnchorPos(panelPosition(e.currentTarget.getBoundingClientRect()))
+            setPickOpen((open) => !open)
+          },
         },
-        onContextMenu: (e) => {
-          // Right click opens the picker; the browser menu would hide it.
-          e.preventDefault()
-          e.stopPropagation()
-          setAnchorPos(panelPosition(e.currentTarget.getBoundingClientRect()))
-          setPickOpen((open) => !open)
-        },
-      },
-      h(SplitIcon, { size: 15 }),
+        h(SplitIcon, { size: 15 }),
+      ),
+      h(ModeSwitch),
     ),
     hover && tip !== null
       ? h(
@@ -1465,6 +1652,7 @@ function SidebarSplitControl(props) {
       // Picking a layout is a request to see the split view: apply the grid, and
       // if the panel is closed open it right away so the chosen layout shows.
       onApply: (nextRows, nextCols) => {
+        if (getMode() === 'review') return
         updateGeometry(nextRows, nextCols)
         if (window.__dswsInSplit !== true) {
           try {
@@ -1472,7 +1660,7 @@ function SidebarSplitControl(props) {
           } catch (_e) {}
         }
       },
-      open: pickOpen,
+      open: !locked && pickOpen,
       onOpenChange: setPickOpen,
       anchorPos,
     }),
@@ -1871,42 +2059,72 @@ function insertAtCaret(area, text, onChange) {
  * the page.
  * @returns draft images, the intake error, and the operations that change them.
  */
-function useDraftImages() {
+function useDraftImages(sessionId) {
+  const [imageFiles, setImageFiles] = useState(
+    () => sessionDraftCache.get(sessionId)?.imageFiles ?? [],
+  )
   const [images, setImages] = useState([])
   const [error, setError] = useState('')
+  const filesRef = useRef(imageFiles)
+  filesRef.current = imageFiles
   const imagesRef = useRef(images)
   imagesRef.current = images
 
-  useEffect(
-    () => () => {
-      for (const image of imagesRef.current) releaseDraftImage(image)
+  // Synchronize image drafts across sibling tiles bound to the same Session.
+  useEffect(() => {
+    setImageFiles(sessionDraftCache.get(sessionId)?.imageFiles ?? [])
+    return sessionDraftCache.subscribe(sessionId, (entry) => {
+      const next = entry?.imageFiles ?? []
+      setImageFiles((prev) => (sameArrayItems(prev, next) ? prev : next))
+    })
+  }, [sessionId])
+
+  // Create and revoke blob: preview URLs strictly inside an effect lifecycle
+  // (never in render / useState init) so discarded renders or StrictMode never
+  // leak object URLs.
+  useEffect(() => {
+    const created = imageFiles.map((file) => draftImageOf(file))
+    setImages(created)
+    return () => {
+      for (const image of created) releaseDraftImage(image)
+    }
+  }, [imageFiles])
+
+  const updateFiles = useCallback(
+    (next) => {
+      setImageFiles(next)
+      sessionDraftCache.patch(sessionId, { imageFiles: next })
     },
-    [],
+    [sessionId],
   )
 
-  const addFiles = useCallback((picked) => {
-    const { accepted, rejected } = intakeImages(
-      picked,
-      imagesRef.current.length,
-      IMAGE_INTAKE_LIMITS,
-    )
-    if (accepted.length > 0) {
-      const added = accepted.map((entry) => draftImageOf(entry.file))
-      setImages((previous) => [...previous, ...added])
-    }
-    setError(rejected.length > 0 ? imageRejectText(rejected[0]) : '')
-  }, [])
+  const addFiles = useCallback(
+    (picked) => {
+      const { accepted, rejected } = intakeImages(
+        picked,
+        filesRef.current.length,
+        IMAGE_INTAKE_LIMITS,
+      )
+      if (accepted.length > 0) {
+        updateFiles([...filesRef.current, ...accepted.map((entry) => entry.file)])
+      }
+      setError(rejected.length > 0 ? imageRejectText(rejected[0]) : '')
+    },
+    [updateFiles],
+  )
 
-  const removeImage = useCallback((id) => {
-    releaseDraftImage(imagesRef.current.find((image) => image.id === id))
-    setImages((previous) => previous.filter((image) => image.id !== id))
-    setError('')
-  }, [])
+  const removeImage = useCallback(
+    (id) => {
+      const index = imagesRef.current.findIndex((image) => image.id === id)
+      if (index >= 0) updateFiles(filesRef.current.filter((_, i) => i !== index))
+      setError('')
+    },
+    [updateFiles],
+  )
 
   const clearImages = useCallback(() => {
-    for (const image of imagesRef.current) releaseDraftImage(image)
-    setImages([])
-  }, [])
+    updateFiles([])
+  }, [updateFiles])
 
   return { images, error, setError, addFiles, removeImage, clearImages }
 }
@@ -1914,6 +2132,54 @@ function useDraftImages() {
 /** Precheck cap for generic attachments; the Host still owns the real budget. */
 const FILE_INTAKE_MAX = 20
 let draftFileSeq = 0
+let draftOwnerSeq = 0
+
+function nextDraftOwnerId() {
+  draftOwnerSeq += 1
+  return `draft-owner-${draftOwnerSeq}`
+}
+
+function createDraftFileEntries(accepted, controllersMap) {
+  return accepted.map((file) => {
+    draftFileSeq += 1
+    const controller = new AbortController()
+    const entry = {
+      id: `draft-file-${draftFileSeq}`,
+      file,
+      name: typeof file.name === 'string' && file.name !== '' ? file.name : 'file',
+      size: Number(file.size) || 0,
+      status: 'uploading',
+      progress: 0,
+      total: Number(file.size) || 0,
+      receiptId: '',
+      error: '',
+      controller,
+    }
+    controllersMap.set(entry.id, controller)
+    return entry
+  })
+}
+
+function abortDraftControllers(controllersMap) {
+  for (const controller of controllersMap.values()) controller.abort()
+  controllersMap.clear()
+}
+
+function toReadyDraftEntry(entry, result) {
+  return {
+    ...entry,
+    status: 'ready',
+    receiptId: result.value.receiptId,
+    progress: result.value.file?.bytes ?? entry.size,
+  }
+}
+
+function readyFileParts(files) {
+  return files
+    .filter((file) => file.status === 'ready')
+    .map((file) => filePart(file.receiptId))
+    .filter((part) => part !== null)
+}
 
 /** Human-readable byte count for a draft file row. */
 function formatFileSize(bytes) {
@@ -1936,19 +2202,40 @@ function formatFileSize(bytes) {
  * @returns draft files, upload state, and the operations that change them.
  */
 function useDraftFiles(fileUpload, sessionId) {
-  const [files, setFiles] = useState([])
+  const ownerIdRef = useRef(null)
+  if (ownerIdRef.current === null) ownerIdRef.current = nextDraftOwnerId()
+  const [files, setFiles] = useState(() => sessionDraftCache.get(sessionId)?.readyFiles ?? [])
+  const [sharedPendingCount, setSharedPendingCount] = useState(
+    () => sessionDraftCache.get(sessionId)?.pendingFiles.length ?? 0,
+  )
   const [error, setError] = useState('')
   const filesRef = useRef(files)
   filesRef.current = files
+  const awaitingResumeRef = useRef(sessionDraftCache.unownedPending(sessionId).length > 0)
+  // Retain the initial array only while guarding a mount-time resume; release
+  // immediately afterwards so old File references never outlive their draft.
+  const initialFilesRef = useRef(awaitingResumeRef.current ? files : null)
   const controllers = useRef(new Map())
+  const claimRef = useRef(() => {})
 
-  useEffect(
-    () => () => {
-      for (const controller of controllers.current.values()) controller.abort()
-      controllers.current.clear()
-    },
-    [],
-  )
+  useEffect(() => {
+    let active = true
+    setSharedPendingCount(sessionDraftCache.get(sessionId)?.pendingFiles.length ?? 0)
+    const unsubscribe = sessionDraftCache.subscribe(sessionId, (entry) => {
+      if (!active) return
+      const nextReady = entry?.readyFiles ?? []
+      setSharedPendingCount(entry?.pendingFiles.length ?? 0)
+      setFiles((previous) => syncReadyFiles(previous, nextReady))
+      claimRef.current()
+    })
+    return () => {
+      active = false
+      unsubscribe()
+      abortDraftControllers(controllers.current)
+      initialFilesRef.current = null
+      sessionDraftCache.detachPending(sessionId, ownerIdRef.current)
+    }
+  }, [sessionId])
 
   const patch = useCallback((id, changes) => {
     setFiles((previous) =>
@@ -1984,11 +2271,13 @@ function useDraftFiles(fileUpload, sessionId) {
                 return
               }
               controllers.current.delete(entry.id)
+              const readyEntry = toReadyDraftEntry(entry, result)
               patch(entry.id, {
                 status: 'ready',
-                receiptId: result.value.receiptId,
-                progress: result.value.file?.bytes ?? entry.size,
+                receiptId: readyEntry.receiptId,
+                progress: readyEntry.progress,
               })
+              sessionDraftCache.addReadyFile(sessionId, readyEntry, ownerIdRef.current)
             },
             (failure) => {
               if (entry.controller.signal.aborted) return
@@ -2015,24 +2304,7 @@ function useDraftFiles(fileUpload, sessionId) {
         return
       }
       const accepted = list.slice(0, room)
-      const entries = accepted.map((file) => {
-        draftFileSeq += 1
-        const controller = new AbortController()
-        const entry = {
-          id: `draft-file-${draftFileSeq}`,
-          file,
-          name: typeof file.name === 'string' && file.name !== '' ? file.name : 'file',
-          size: Number(file.size) || 0,
-          status: 'uploading',
-          progress: 0,
-          total: Number(file.size) || 0,
-          receiptId: '',
-          error: '',
-          controller,
-        }
-        controllers.current.set(entry.id, controller)
-        return entry
-      })
+      const entries = createDraftFileEntries(accepted, controllers.current)
       setFiles((previous) => [...previous, ...entries])
       setError(list.length > room ? t('composer.file.tooMany', { count: FILE_INTAKE_MAX }) : '')
       start(entries)
@@ -2040,25 +2312,58 @@ function useDraftFiles(fileUpload, sessionId) {
     [fileUpload, sessionId, start],
   )
 
-  const removeFile = useCallback((id) => {
-    controllers.current.get(id)?.abort()
-    controllers.current.delete(id)
-    setFiles((previous) => previous.filter((file) => file.id !== id))
-    setError('')
-  }, [])
+  const removeFile = useCallback(
+    (id) => {
+      controllers.current.get(id)?.abort()
+      controllers.current.delete(id)
+      setFiles((previous) => previous.filter((file) => file.id !== id))
+      sessionDraftCache.removeReadyFile(sessionId, id)
+      setError('')
+    },
+    [sessionId],
+  )
 
   const clearFiles = useCallback(() => {
-    for (const controller of controllers.current.values()) controller.abort()
-    controllers.current.clear()
+    abortDraftControllers(controllers.current)
+    awaitingResumeRef.current = false
+    initialFilesRef.current = null
     setFiles([])
   }, [])
 
-  const uploading = files.some((file) => file.status === 'uploading')
+  const claimUnowned = useCallback(() => {
+    if (fileUpload === undefined || fileUpload === null || sessionId === undefined) return
+    const room = Math.max(0, FILE_INTAKE_MAX - filesRef.current.length)
+    if (room === 0) return
+    const claimed = sessionDraftCache.claimPending(sessionId, ownerIdRef.current, room)
+    if (claimed.length === 0) return
+    awaitingResumeRef.current = true
+    initialFilesRef.current = filesRef.current
+    addFiles(claimed)
+  }, [addFiles, fileUpload, sessionId])
+  claimRef.current = claimUnowned
+
+  // Resume uploads that were aborted when this Session's tile unmounted.
+  useEffect(() => {
+    claimUnowned()
+  }, [claimUnowned])
+
+  useEffect(() => {
+    // Skip the mount commit while `addFiles(resume)` is still queued: its
+    // `setFiles` commits on the next render, so syncing the pre-resume `files`
+    // closure here would clear this owner's `pendingFiles` for one frame and
+    // lose them on an immediate unmount.
+    if (awaitingResumeRef.current && files === initialFilesRef.current) return
+    awaitingResumeRef.current = false
+    initialFilesRef.current = null
+    sessionDraftCache.patch(sessionId, {
+      pendingOwner: ownerIdRef.current,
+      pendingFiles: partitionDraftFiles(files).pendingFiles,
+    })
+  }, [files, sessionId])
+
+  const uploading = files.some((file) => file.status === 'uploading') || sharedPendingCount > 0
   const failed = files.find((file) => file.status === 'error')
-  const ready = files
-    .filter((file) => file.status === 'ready')
-    .map((file) => filePart(file.receiptId))
-    .filter((part) => part !== null)
+  const ready = readyFileParts(files)
   return { files, error, setError, addFiles, removeFile, clearFiles, uploading, failed, ready }
 }
 
@@ -2454,6 +2759,7 @@ function useCellEscapeStop(enabled, stop, textareaRef, timeoutMs) {
 function Composer(props) {
   const {
     session,
+    sessionId,
     text,
     onText,
     running,
@@ -2471,6 +2777,7 @@ function Composer(props) {
     readDraftRevision,
     clearSentDraft,
   } = props
+  const draftId = sessionId ?? session?.sessionId
   const [sending, setSending] = useState(false)
   const aliveRef = useRef(true)
   useLayoutEffect(() => {
@@ -2492,7 +2799,28 @@ function Composer(props) {
   const [stopping, setStopping] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [focused, setFocused] = useState(false)
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(() => sessionDraftCache.get(draftId)?.expanded === true)
+  const expandedRef = useRef(expanded)
+  expandedRef.current = expanded
+  useEffect(() => {
+    const next = sessionDraftCache.get(draftId)?.expanded === true
+    expandedRef.current = next
+    setExpanded(next)
+    return sessionDraftCache.subscribe(draftId, (entry) => {
+      const value = entry?.expanded === true
+      expandedRef.current = value
+      setExpanded(value)
+    })
+  }, [draftId])
+  const updateExpanded = useCallback(
+    (next) => {
+      const value = typeof next === 'function' ? next(expandedRef.current) : next
+      expandedRef.current = value
+      setExpanded(value)
+      sessionDraftCache.patch(draftId, { expanded: value })
+    },
+    [draftId],
+  )
   const [hoverExpand, setHoverExpand] = useState(false)
   const [attachOpen, setAttachOpen] = useState(false)
   const {
@@ -2502,7 +2830,7 @@ function Composer(props) {
     addFiles: addImageFiles,
     removeImage,
     clearImages,
-  } = useDraftImages()
+  } = useDraftImages(draftId)
   const {
     files,
     error: fileError,
@@ -2513,7 +2841,7 @@ function Composer(props) {
     uploading,
     failed,
     ready: fileParts,
-  } = useDraftFiles(fileUpload, session?.sessionId)
+  } = useDraftFiles(fileUpload, draftId)
   const textareaRef = useRef(null)
   // The callback below captures the Session it started with; this ref follows
   // committed props so an in-flight send can stop when the tile is rebound.
@@ -2595,6 +2923,7 @@ function Composer(props) {
     if (session === undefined || session === null || sending) return
     const isCurrentSession = () => latestSessionRef.current === session
     const sendRev = readDraftRevision?.()
+    const mediaSendRev = draftId ? sessionDraftCache.captureRevision(draftId) : 0
     const line = parseSlashLine(text)
     if (line !== null) {
       const hasAttachments = images.length > 0 || files.length > 0
@@ -2619,10 +2948,11 @@ function Composer(props) {
       }
       if (admission.action === 'command') {
         const cleared = clearSentDraft ? clearSentDraft(sendRev) : true
-        if (cleared) {
-          if (!clearSentDraft) onText('')
-          setExpanded(false)
-        }
+        const mediaCleared = draftId
+          ? sessionDraftCache.clearIfRevision(draftId, mediaSendRev)
+          : true
+        if (cleared && !clearSentDraft) onText('')
+        if (cleared && mediaCleared) updateExpanded(false)
         return
       }
       if (admission.action === 'unknown-command') {
@@ -2639,7 +2969,8 @@ function Composer(props) {
     if (text.trim() === '' && images.length === 0 && files.length === 0) return
     updateSending(true)
     setError('')
-    let cleared = false
+    let textCleared = false
+    let mediaCleared = false
     let outcome
     try {
       outcome = await promptWhileCurrent(
@@ -2654,7 +2985,8 @@ function Composer(props) {
         {
           mode: readSendMode,
           onAccepted: () => {
-            cleared = clearSentDraft ? clearSentDraft(sendRev) : true
+            textCleared = clearSentDraft ? clearSentDraft(sendRev) : true
+            mediaCleared = draftId ? sessionDraftCache.clearIfRevision(draftId, mediaSendRev) : true
           },
         },
       )
@@ -2671,13 +3003,16 @@ function Composer(props) {
       setError(t(key, { error }))
       return
     }
-    clearImages()
-    clearFiles()
-    if (cleared && !clearSentDraft) onText('')
-    if (cleared) setExpanded(false)
+    if (mediaCleared) {
+      clearImages()
+      clearFiles()
+      updateExpanded(false)
+    }
+    if (textCleared && !clearSentDraft) onText('')
     textareaRef.current?.focus()
   }, [
     session,
+    draftId,
     text,
     onText,
     images,
@@ -2691,6 +3026,7 @@ function Composer(props) {
     clearImages,
     clearFiles,
     updateSending,
+    updateExpanded,
     readDraftRevision,
     clearSentDraft,
   ])
@@ -2920,7 +3256,7 @@ function Composer(props) {
           onMouseEnter: () => setHoverExpand(true),
           onMouseLeave: () => setHoverExpand(false),
           onClick: () => {
-            setExpanded((open) => !open)
+            updateExpanded((open) => !open)
             requestAnimationFrame(() => textareaRef.current?.focus())
           },
           style: composerExpandStyle(hoverExpand),
@@ -4380,7 +4716,10 @@ function CellView(props) {
   } = props
   const [binding, setBinding] = useState(null)
   const [error, setError] = useState(null)
-  const [inputText, setInputText] = useState('')
+  const draftStorage = useMemo(() => browserStorage(), [])
+  const [inputText, setInputText] = useState(() =>
+    sessionId ? readLiveDraft(draftStorage, sessionId) : '',
+  )
   const [mirrorNotice, setMirrorNotice] = useState('')
   const [sending, setSending] = useState(false)
   const sendingRef = useRef(false)
@@ -4396,7 +4735,6 @@ function CellView(props) {
   // Per-Session draft persistence with in-tab revision sync so sibling tiles
   // showing the same Session never overwrite each other's newer edits, and a
   // delayed send callback clears only the exact revision it submitted.
-  const draftStorage = useMemo(() => browserStorage(), [])
   const saveTimerRef = useRef(null)
   const pendingSaveRef = useRef(null)
   const flushDraft = useCallback(() => {
@@ -4759,9 +5097,9 @@ function CellView(props) {
         h(TurnRail, { items: railItems, bodyRef, session: binding.session }),
       ),
     ),
-    // Image previews need the Composer's unmount hook, so the images live there;
-    // the typed text stays in this cell's state, now keyed by Session so a rebind
-    // restores the right draft instead of carrying the previous one over.
+    // Image previews and generic uploads live in Composer + `sessionDraftCache`;
+    // `CellSurface` keys `CellView` by `sessionId` and `draft-store` is the
+    // single source of truth for typed text across swaps, review evictions, and reloads.
     h(QueueDock, { items: queueItems, session: binding.session }),
     h(DraftMirrorBar, {
       mainDraft,
@@ -4776,6 +5114,7 @@ function CellView(props) {
       t,
       composer: h(Composer, {
         session: binding.session,
+        sessionId,
         text: inputText,
         onText: updateText,
         onSendingChange,
@@ -5499,6 +5838,35 @@ function CellTitle(props) {
   )
 }
 
+/** Stable key for the ready catalog id list, or null before the catalog is ready. */
+function knownCatalogKey(list) {
+  if (list?.phase !== 'ready') return null
+  return (list.ids ?? []).join('\u0001')
+}
+
+/** Live known Session ids once the catalog is ready, or null beforehand. */
+function liveKnownIds(ready, ids, fresh, archived) {
+  if (!ready) return null
+  const known = new Set(ids ?? [])
+  for (const id of fresh) {
+    if (!archived.has(id)) known.add(id)
+  }
+  return known
+}
+
+/** Advance review occupancy for pending, geometry, or archive/catalog changes. */
+function stepReviewState(prev, args) {
+  const { capacity, baseCells, pendingList, filter, pendingChanged, now } = args
+  if (prev === null) {
+    return reconcileReview(createReviewState(capacity, baseCells), pendingList, now, filter)
+  }
+  if (prev.capacity !== capacity || pendingChanged) {
+    const base = resizeReview(prev, capacity, baseCells)
+    return reconcileReview(base, pendingList, now, filter)
+  }
+  return pruneReviewArchived(prev, filter, now)
+}
+
 // ---------- split grid panel ----------
 function SplitMain(props) {
   const sessions = props.__sessions
@@ -5541,6 +5909,24 @@ function SplitMain(props) {
     cellDrafts.forget(index)
     setCreation((prev) => (prev[index] ? { ...prev, [index]: { busy: false, error: '' } } : prev))
   }, [])
+  // Entering review mode locks the display layout synchronously, so invalidate
+  // every in-flight createChat generation immediately via the mode store before
+  // any pending promise can resolve and rewrite `cells`.
+  const invalidateDrafts = useCallback(() => {
+    for (const key of Object.keys(draftGeneration.current)) {
+      const index = Number(key)
+      draftGeneration.current[index] = (draftGeneration.current[index] ?? 0) + 1
+      cellDrafts.forget(index)
+    }
+    setCreation({})
+  }, [])
+  useEffect(
+    () =>
+      subscribeMode(() => {
+        if (getMode() === 'review') invalidateDrafts()
+      }),
+    [invalidateDrafts],
+  )
   const [cells, setCells] = useState(() => {
     const s = saved?.cells ?? []
     // Keep assignments that the current (smaller) grid hides, so shrinking and
@@ -5550,7 +5936,97 @@ function SplitMain(props) {
     for (let i = 0; i < s.length; i++) arr[i] = normalizeCell(s[i])
     return arr
   })
-  const activeSessionId = cells[activeCell]?.id
+  // Review mode reads the same per-instance pending registry every cell uses,
+  // flattened to the Sessions currently pending. Entry order is remembered by
+  // the review state, so a Map iteration change never reshuffles seats.
+  const cellsRef = useRef(cells)
+  cellsRef.current = cells
+  const mode = useSyncExternalStore(subscribeMode, getMode)
+  const statusStore = React.useContext(SessionStatusContext)
+  const statusSubscribe = useCallback(
+    (cb) => statusStore?.subscribe?.(cb) ?? (() => {}),
+    [statusStore],
+  )
+  const statusSnapshot = useCallback(() => statusStore?.getSnapshot(), [statusStore])
+  const statusMap = useSyncExternalStore(statusSubscribe, statusSnapshot)
+  const pendingList = useMemo(() => {
+    const ids = []
+    if (statusMap?.keys) {
+      for (const id of statusMap.keys()) {
+        if (pendingOf(statusMap, id) && !isArchivedSession(archived, id)) ids.push(id)
+      }
+    }
+    return ids
+  }, [statusMap, archived])
+  const pendingKey = pendingList.join('\u0001')
+  const knownKey = knownCatalogKey(list)
+  const archivedKey = useMemo(() => [...archived].sort().join('\u0001'), [archived])
+  const listRef = useRef(list)
+  listRef.current = list
+  const archivedRef = useRef(archived)
+  archivedRef.current = archived
+  const pendingKeyRef = useRef(pendingKey)
+  // Review occupancy is derived state, rebuilt when the pending set, grid
+  // shape, archive set, or live catalog changes. It starts from a frozen copy
+  // of the display grid, so nothing that happens in review is ever written back
+  // to the saved layout, while archived/deleted Sessions are evicted live from
+  // `cells`, `restore`, and `order`.
+  const [reviewState, setReviewState] = useState(null)
+  useEffect(() => {
+    if (mode !== 'review') {
+      pendingKeyRef.current = pendingKey
+      setReviewState(null)
+      return
+    }
+    const pendingChanged = pendingKeyRef.current !== pendingKey
+    pendingKeyRef.current = pendingKey
+    const filter = {
+      archived: archivedRef.current,
+      known: liveKnownIds(
+        knownKey !== null,
+        listRef.current?.ids,
+        freshSessions.current,
+        archivedRef.current,
+      ),
+    }
+    sessionDraftCache.prune(filter.archived, filter.known)
+    pruneDraftSync(filter.archived, filter.known)
+    setReviewState((prev) =>
+      stepReviewState(prev, {
+        capacity: rows * cols,
+        baseCells: cellsRef.current,
+        pendingList,
+        filter,
+        pendingChanged,
+        now: Date.now(),
+      }),
+    )
+  }, [mode, pendingKey, rows, cols, archivedKey, knownKey])
+  const touchCell = useCallback((cell, index) => {
+    const key = slotKeyOf(cell, index)
+    if (key === null) return
+    setReviewState((prev) => (prev === null ? prev : touchReview(prev, key, Date.now())))
+  }, [])
+  // Ctrl+Shift+M toggles mode, but only while the split panel is the open view:
+  // the panel unmounts when it is closed, and `__dswsInSplit` guards a frame
+  // where the native view has taken over. This is panel-scoped, not a global
+  // application shortcut, so it never competes with the shell's own bindings.
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (!isModeToggleKey(event)) return
+      if (!window.__dswsInSplit) return
+      event.preventDefault()
+      event.stopPropagation()
+      updateMode(getMode() === 'review' ? 'display' : 'review')
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+  const renderCells = useMemo(() => {
+    if (mode === 'review' && reviewState !== null) return computeRenderCells(reviewState)
+    return cells
+  }, [mode, reviewState, cells])
+  const activeSessionId = renderCells[activeCell]?.id
   // The native current key is an input, not just a guard read: DSH's startup
   // restore and the sidebar change it, and each change must re-run the sync so
   // a late-arriving tile Session still becomes current once the catalog and
@@ -5615,6 +6091,12 @@ function SplitMain(props) {
   const [colRatios, setColRatios] = useState(() => normalizeRatios(saved?.colRatios, geometry.cols))
   // Row weights, the vertical twin of `colRatios`; same persistence rules.
   const [rowRatios, setRowRatios] = useState(() => normalizeRatios(saved?.rowRatios, geometry.rows))
+  const updateColRatios = useCallback((next) => {
+    if (getMode() !== 'review') setColRatios(next)
+  }, [])
+  const updateRowRatios = useCallback((next) => {
+    if (getMode() !== 'review') setRowRatios(next)
+  }, [])
   // Text metrics the size floors are measured in. Read from the live grid so a
   // reader who changed the app's text size gets floors that match it.
   const [metrics, setMetrics] = useState({ fontPx: 15, linePx: 18, headerPx: 36 })
@@ -5785,6 +6267,9 @@ function SplitMain(props) {
   }, [cols, rows])
 
   useEffect(() => {
+    // Review mode freezes the saved display layout on disk so neither settings
+    // cap changes nor review clicks overwrite it; exiting review resumes saving.
+    if (!canMutateLayout(mode)) return
     saveLayout({
       rows,
       cols,
@@ -5793,9 +6278,10 @@ function SplitMain(props) {
       zooms,
       colRatios,
       rowRatios,
+      mode,
       inSplit: window.__dswsInSplit ?? false,
     })
-  }, [rows, cols, cells, activeCell, zooms, colRatios, rowRatios])
+  }, [mode, rows, cols, cells, activeCell, zooms, colRatios, rowRatios])
 
   // Drop stale references: a pinned cell whose Session left the catalog empties,
   // and a Workspace cell keeps its scope but lets the dead Session go. Archiving
@@ -5808,6 +6294,7 @@ function SplitMain(props) {
       if (known.has(id) || archived.has(id)) freshSessions.current.delete(id)
       else known.add(id)
     }
+    sessionDraftCache.prune(archived, known)
     cells.forEach((cell, index) => {
       if (cell?.id && (!known.has(cell.id) || archived.has(cell.id))) forgetDraft(index)
     })
@@ -5822,6 +6309,7 @@ function SplitMain(props) {
   // destroy the composer draft when the request never settles.
   const createChat = useCallback(
     (index) => {
+      if (getMode() === 'review') return Promise.resolve(undefined)
       const cell = cells[index]
       const target = newChatTarget(cell, cells[activeCell], items, workspaceItems)
       const generation = (draftGeneration.current[index] ?? 0) + 1
@@ -5832,13 +6320,16 @@ function SplitMain(props) {
           sessions.create(request).then((sessionId) => ({ ok: true, value: { sessionId } })),
         )
         .then((id) => {
-          // A pick, drop, or clear during the request owns the tile now; the
-          // created Session stays in the catalog but must not take it back.
+          // A pick, drop, clear, or entering review mode owns the tile now; the
+          // created Session stays in the catalog but must not rewrite a locked layout.
           if (draftGeneration.current[index] !== generation) return id
+          if (getMode() === 'review') return id
           freshSessions.current.add(id)
           cellDrafts.forget(index)
           setCells((prev) => {
-            if (draftGeneration.current[index] !== generation) return prev
+            if (!canCommitChatCreation(generation, draftGeneration.current[index], getMode())) {
+              return prev
+            }
             const current = prev[index]
             const next = [...prev]
             next[index] = current?.t === 'workspace' ? { ...current, id } : { t: 'session', id }
@@ -5848,7 +6339,7 @@ function SplitMain(props) {
           return id
         })
         .catch((failure) => {
-          if (draftGeneration.current[index] === generation) {
+          if (canCommitChatCreation(generation, draftGeneration.current[index], getMode())) {
             setCreation((prev) => ({
               ...prev,
               [index]: {
@@ -5912,11 +6403,12 @@ function SplitMain(props) {
   return h(
     'div',
     { className: 'dsws-grid', style: gridStyle, ref: gridRef },
+    mode === 'review' ? h(ReviewBanner) : null,
     Array.from({ length: total }, (_, i) =>
       h(SplitCell, {
         key: i,
         index: i,
-        cell: cells[i],
+        cell: renderCells[i],
         sessions,
         fileUpload,
         uiSession,
@@ -5931,6 +6423,7 @@ function SplitMain(props) {
         ready: list?.phase === 'ready',
         creating: creation[i]?.busy === true,
         createError: creation[i]?.error ?? '',
+        locked: mode === 'review',
         onNewChat: () => createChat(i),
         active: i === activeCell,
         stopSequenceMs,
@@ -5941,12 +6434,21 @@ function SplitMain(props) {
         headerStyle: cellHeaderStyle,
         onActivate: () => {
           setActiveCell(i)
-          const id = cells[i]?.id
+          const id = renderCells[i]?.id
           if (id) syncNative(id)
+          if (mode === 'review') touchCell(renderCells[i], i)
         },
-        onDragOverCell: () => setDragOver(i),
+        onDragOverCell: () => {
+          if (mode !== 'review') setDragOver(i)
+        },
         onDragLeaveCell: () => setDragOver((current) => (current === i ? -1 : current)),
         onDropCell: (raw) => {
+          // Review mode keeps the display grid as a fixed backdrop; dragging a
+          // Session onto a tile would rewrite what it is meant to preserve.
+          if (mode === 'review') {
+            setDragOver(-1)
+            return
+          }
           // Clear the drop highlight here: a successful drop often lands without a
           // following dragleave, which would leave the tile looking hovered.
           setDragOver(-1)
@@ -5957,6 +6459,7 @@ function SplitMain(props) {
           }
         },
         onPick: (id) => {
+          if (mode === 'review') return
           forgetDraft(i)
           const cell = cells[i]
           if (id === null) {
@@ -5975,7 +6478,8 @@ function SplitMain(props) {
       axis: 'x',
       ratios: colRatios,
       mins: colFloor,
-      onChange: setColRatios,
+      locked: mode === 'review',
+      onChange: updateColRatios,
       onDraggingChange: (active) => setDragging((count) => Math.max(0, count + (active ? 1 : -1))),
       readMetrics,
       gridRef,
@@ -5985,7 +6489,8 @@ function SplitMain(props) {
       axis: 'y',
       ratios: rowRatios,
       mins: rowFloor,
-      onChange: setRowRatios,
+      locked: mode === 'review',
+      onChange: updateRowRatios,
       onDraggingChange: (active) => setDragging((count) => Math.max(0, count + (active ? 1 : -1))),
       readMetrics,
       gridRef,
@@ -5994,9 +6499,35 @@ function SplitMain(props) {
   )
 }
 
+/** Watch window-level drag termination events so a lost pointerup never pins the cursor. */
+function watchGutterDragEnd(stop) {
+  const settle = () => {
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onCancel)
+    window.removeEventListener('blur', onBlur)
+  }
+  const onUp = () => {
+    settle()
+    stop(true)
+  }
+  const onCancel = () => {
+    settle()
+    stop(false)
+  }
+  const onBlur = () => {
+    settle()
+    stop(false)
+  }
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onCancel)
+  window.addEventListener('blur', onBlur)
+  return settle
+}
+
 /** Keyboard adjustment for one separator, shared by the gutter component. */
 function handleGutterKey(props, index, event) {
-  const { axis, ratios, mins, onChange, extentOf, reset } = props
+  const { axis, ratios, mins, onChange, extentOf, reset, locked } = props
+  if (locked) return
   if (event.key === 'Home') {
     event.preventDefault()
     reset()
@@ -6025,6 +6556,7 @@ function SplitGutters(props) {
     axis,
     ratios,
     mins,
+    locked = false,
     onChange,
     onDraggingChange = () => {},
     readMetrics = () => {},
@@ -6095,11 +6627,18 @@ function SplitGutters(props) {
     if (drag.current !== null && drag.current.ratios.length !== ratios.length) stop(false)
   }, [ratios.length])
 
+  // Locking into review mode mid-drag aborts the drag without committing.
+  useEffect(() => {
+    if (locked && drag.current !== null) stop(false)
+  }, [locked])
+
   // Keep every hook above this early return; changing the track count must not
   // change the hook order between renders.
   if (ratios.length < 2) return null
+  if (locked) return null
 
   const begin = (index) => (event) => {
+    if (locked) return
     // Pointer detail is reliable even when preventDefault suppresses dblclick.
     if (event.detail === 2) {
       event.preventDefault()
@@ -6136,27 +6675,7 @@ function SplitGutters(props) {
     // The drag has to end even when the element never sees an up event: the
     // window can lose focus mid-drag (alt-tab, a system dialog) and a captured
     // pointer left behind pins the resize cursor on the page.
-    const settle = () => {
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onCancel)
-      window.removeEventListener('blur', onBlur)
-    }
-    const onUp = () => {
-      settle()
-      stop(true)
-    }
-    const onCancel = () => {
-      settle()
-      stop(false)
-    }
-    const onBlur = () => {
-      settle()
-      stop(false)
-    }
-    drag.current.settle = settle
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onCancel)
-    window.addEventListener('blur', onBlur)
+    drag.current.settle = watchGutterDragEnd(stop)
   }
 
   const move = (event) => {
@@ -6175,9 +6694,11 @@ function SplitGutters(props) {
   }
 
   const onKeyDown = (index) => (event) =>
-    handleGutterKey({ axis, ratios, mins, onChange, extentOf, reset }, index, event)
+    handleGutterKey({ axis, ratios, mins, onChange, extentOf, reset, locked }, index, event)
 
-  const reset = () => onChange(equalRatios(ratios.length))
+  const reset = () => {
+    if (!locked) onChange(equalRatios(ratios.length))
+  }
 
   return h(
     React.Fragment,
@@ -6289,7 +6810,7 @@ function SplitCell(props) {
       onDragOver: (e) => {
         e.preventDefault()
         try {
-          e.dataTransfer.dropEffect = 'move'
+          e.dataTransfer.dropEffect = props.locked ? 'none' : 'move'
         } catch (_e) {}
         onDragOverCell()
       },
@@ -6322,40 +6843,58 @@ function SplitCell(props) {
             'data-dsws-header': 'true',
           },
           h(CellHeaderTitle, { sess, sessions, projectTitle, index }),
-          sid === null ? null : h(SessionPicker, pickerProps),
-          sid === null ? null : h(NewChatButton, { creating, onClick: onNewChat }),
+          h(CellHeaderActions, {
+            sid,
+            locked: props.locked,
+            pickerProps,
+            creating,
+            onNewChat,
+          }),
         ),
       },
-      sid !== null && createError !== ''
+      !props.locked && sid !== null && createError !== ''
         ? h(CreationNotice, { message: createError, ready, creating, onRetry: onNewChat })
         : null,
-      sid === null
-        ? h(EmptyCell, {
-            options,
-            wsTitle,
-            picker: pickerProps,
-            pickerLabel: t('split.chat.choose'),
-            ready,
-            creating,
-            createError,
-            onNewChat,
-          })
-        : h(CellView, {
-            key: sid,
-            sessions,
-            sessionId: sid,
-            fileUpload,
-            remote,
-            readBusyEnter: props.readBusyEnter,
-            getConversation: props.getConversation,
-            active,
-            stopSequenceMs,
-          }),
+      h(CellSurface, {
+        cell,
+        locked: props.locked,
+        options,
+        wsTitle,
+        pickerProps,
+        ready,
+        creating,
+        createError,
+        onNewChat,
+        sessions,
+        fileUpload,
+        uiSession,
+        remote,
+        readBusyEnter: props.readBusyEnter,
+        getConversation: props.getConversation,
+        active,
+        stopSequenceMs,
+      }),
     ),
   )
 }
 
-/** Header title: the Session's name (keyed by Session id), or the empty slot label. */
+/**
+ * Header actions for an occupied tile: switch Session or start a fresh chat.
+ * Hidden while a tile is locked (review mode keeps the display grid fixed).
+ */
+function CellHeaderActions(props) {
+  const { sid, locked, pickerProps, creating, onNewChat } = props
+  if (sid === null) return null
+  if (locked) return null
+  return h(
+    React.Fragment,
+    null,
+    h(SessionPicker, pickerProps),
+    h(NewChatButton, { creating, onClick: onNewChat }),
+  )
+}
+
+/** Header title: the Session's name (keyed by Session id), or the empty-tile slot label. */
 function CellHeaderTitle(props) {
   const { sess, sessions, projectTitle, index } = props
   if (sess) {
@@ -6383,6 +6922,49 @@ function CellHeaderTitle(props) {
   )
 }
 
+/** Tile body: the empty-tile picker, or the live Session view. */
+function CellSurface(props) {
+  const {
+    cell,
+    locked,
+    sessions,
+    fileUpload,
+    uiSession,
+    remote,
+    getConversation,
+    active,
+    stopSequenceMs,
+  } = props
+  const sid = cell?.id ?? null
+  if (sid === null) {
+    if (locked) return null
+    return h(EmptyCell, {
+      options: props.options,
+      wsTitle: props.wsTitle,
+      picker: props.pickerProps,
+      pickerLabel: t('split.chat.choose'),
+      ready: props.ready,
+      creating: props.creating,
+      createError: props.createError,
+      onNewChat: props.onNewChat,
+    })
+  }
+  // Key by Session id so restoring or swapping a different Session into the
+  // same slot unmounts the previous CellView instead of carrying its unsent
+  // composer draft or transient view state onto the incoming Session.
+  return h(CellView, {
+    key: sid,
+    sessions,
+    sessionId: sid,
+    fileUpload,
+    uiSession,
+    remote,
+    readBusyEnter: props.readBusyEnter,
+    getConversation,
+    active,
+    stopSequenceMs,
+  })
+}
 /** Picker description shared by the tile header and the empty-tile body. */
 function pickerPropsFor(sid, rows, wsTitle, onPick) {
   return {
@@ -6656,7 +7238,9 @@ export function apply(ctx) {
     } catch (_e) {}
     const cur = loadLayout() ?? {}
     const start = savedGeometry(cur)
-    const geo = fitGeometry(start.rows, start.cols, getLimits().maxCells)
+    const geo = canMutateLayout(getMode())
+      ? fitGeometry(start.rows, start.cols, getLimits().maxCells)
+      : start
     saveLayout({ ...cur, rows: geo.rows, cols: geo.cols, inSplit })
   }
   ctx.effect(
@@ -6809,6 +7393,13 @@ if (
     )
   }
 
+  /** SplitMain fixture wrapped in the status context so review-mode flows can drive live status. */
+  function SplitMainProbe(props) {
+    const { statusStore, ...rest } = props
+    const StatusCtx = SessionStatusContext
+    return h(StatusCtx.Provider, { value: statusStore ?? null }, h(SplitMain, rest))
+  }
+
   const fixtures = {
     approval: ApprovalCard,
     question: QuestionCard,
@@ -6830,6 +7421,11 @@ if (
     empty: EmptyCell,
     creationError: CreationNotice,
     gutters: SplitGutters,
+    mode: ModeSwitch,
+    reviewBanner: ReviewBanner,
+    sidebarControl: SidebarSplitControl,
+    limitsRow: LimitsRow,
+    splitMain: SplitMainProbe,
   }
   const roots = new WeakMap()
   window.__dswsTest = {
@@ -6852,5 +7448,15 @@ if (
     },
     resetDraftSync,
     notifyDraft,
+    getMode,
+    setMode: updateMode,
+    getGeometry,
+    setGeometry: updateGeometry,
+    getLimits,
+    setLimits: updateLimits,
+    draftCacheGet: (id) => sessionDraftCache.get(id),
+    draftCachePatch: (id, changes) => sessionDraftCache.patch(id, changes),
+    draftCacheSize: () => sessionDraftCache.size(),
+    clearDraftCache: () => sessionDraftCache.clearAll(),
   }
 }
