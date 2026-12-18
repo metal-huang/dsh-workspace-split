@@ -6724,11 +6724,24 @@ if (
     creationError: CreationNotice,
     gutters: SplitGutters,
   }
+  const roots = new WeakMap()
   window.__dswsTest = {
     render(name, node, props = {}) {
       const Component = fixtures[name]
       if (Component === undefined || node === null) throw new Error(`unknown fixture: ${name}`)
-      createRoot(node).render(h(Component, { ...props, t, lang: 'zh' }))
+      let root = roots.get(node)
+      if (root === undefined) {
+        root = createRoot(node)
+        roots.set(node, root)
+      }
+      root.render(h(Component, { ...props, t, lang: 'zh' }))
+    },
+    unmount(node) {
+      const root = roots.get(node)
+      if (root !== undefined) {
+        root.unmount()
+        roots.delete(node)
+      }
     },
   }
 }
