@@ -245,3 +245,22 @@ describe('DSH public contract', { skip: installed ? false : `no DSH install at $
     includes('dsh-file-reference/lib/types/grammar.js', ['activeAtToken', 'formatFileMention'])
   })
 })
+
+// The mirror / push path resolves conversation.input.for(scope) and pushes cell
+// text with requestDraftInitialization(binding, { whenDraftExists }). An upstream
+// rename of the resolver method or the option would silently break the import
+// button, so pin both. Kept in its own describe so the big contract block above
+// stays under the lint line budget.
+describe(
+  'conversation draft-initialization contract',
+  { skip: installed ? false : `no DSH install at ${root}` },
+  () => {
+    it('keeps requestDraftInitialization and whenDraftExists', () => {
+      includes('dsh-client-ui-conversation/lib/types/client/contract/input.d.ts', [
+        'export interface SessionInputResolver {',
+        'requestDraftInitialization(binding: SessionBinding, options: DraftInitializationOptions): DraftInitializationResult;',
+        "readonly whenDraftExists?: 'replace' | 'append' | 'keep';",
+      ])
+    })
+  },
+)

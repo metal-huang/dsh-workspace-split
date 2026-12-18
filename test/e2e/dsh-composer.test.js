@@ -603,6 +603,594 @@ describe('split composer parity (headless DSH)', { skip }, () => {
     assert.equal(result.title, 'Long session title')
   })
 
+  it('offers pull (main->cell) or push (cell->main) but never both', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const mk = () => { const d = document.createElement('div'); document.body.append(d); return d }
+        let pulls = 0
+        let pushes = 0
+
+        // A: main non-empty and different -> pull (main -> cell).
+        const pullRoot = mk()
+        window.__dswsTest.render('mirror', pullRoot, {
+          mainDraft: 'hello from the main input',
+          cellDraft: 'a different cell draft',
+          onPull: () => { pulls += 1 },
+          onPush: () => { pushes += 1 },
+          blocked: '',
+        })
+        await new Promise((done) => setTimeout(done, 80))
+        const pullBar = pullRoot.querySelector('[data-dsws-mirror]')
+        const pullAction = pullBar?.getAttribute('data-dsws-mirror') ?? ''
+        const pullLabel = pullBar?.innerText ?? ''
+        const pullBtn = pullBar?.querySelector('button')
+        const pullBtnText = pullBtn?.innerText ?? ''
+        if (pullBtn) pullBtn.click()
+        await new Promise((done) => setTimeout(done, 10))
+
+        // B: main empty and cell non-empty -> push (cell -> main).
+        const pushRoot = mk()
+        window.__dswsTest.render('mirror', pushRoot, {
+          mainDraft: '',
+          cellDraft: 'cell-only draft',
+          onPull: () => { pulls += 100 },
+          onPush: () => { pushes += 1 },
+          blocked: '',
+        })
+        await new Promise((done) => setTimeout(done, 80))
+        const pushBar = pushRoot.querySelector('[data-dsws-mirror]')
+        const pushAction = pushBar?.getAttribute('data-dsws-mirror') ?? ''
+        const pushBtn = pushBar?.querySelector('button')
+        const pushBtnText = pushBtn?.innerText ?? ''
+        if (pushBtn) pushBtn.click()
+        await new Promise((done) => setTimeout(done, 10))
+
+        // Hidden: identical non-empty, and both empty.
+        const sameRoot = mk()
+        window.__dswsTest.render('mirror', sameRoot, {
+          mainDraft: 'same text', cellDraft: 'same text', onPull: () => {}, onPush: () => {}, blocked: '',
+        })
+        const emptyRoot = mk()
+        window.__dswsTest.render('mirror', emptyRoot, {
+          mainDraft: '', cellDraft: '', onPull: () => {}, onPush: () => {}, blocked: '',
+        })
+        // Blocked notice renders on a push row, never on a pull row.
+        const blockedRoot = mk()
+        window.__dswsTest.render('mirror', blockedRoot, {
+          mainDraft: '', cellDraft: 'cell text', onPull: () => {}, onPush: () => {},
+          blocked: '主输入框已有内容，未导入',
+        })
+        const pullBlockedRoot = mk()
+        window.__dswsTest.render('mirror', pullBlockedRoot, {
+          mainDraft: 'main text', cellDraft: 'cell text', onPull: () => {}, onPush: () => {},
+          blocked: '主输入框已有内容，未导入',
+        })
+        await new Promise((done) => setTimeout(done, 80))
+
+        return {
+          pullAction, pullLabel, pullBtnText,
+          pushAction, pushBtnText,
+          pulls, pushes,
+          hiddenSame: sameRoot.querySelector('[data-dsws-mirror]') === null,
+          hiddenEmpty: emptyRoot.querySelector('[data-dsws-mirror]') === null,
+          blockedText: blockedRoot.querySelector('[data-dsws-mirror]')?.innerText ?? '',
+          pullBlockedStatus: pullBlockedRoot.querySelector('[role="status"]') !== null,
+        }
+      })()`,
+    )
+    assert.equal(result.pullAction, 'pull')
+    assert.ok(
+      result.pullLabel.includes('hello from the main input'),
+      'pull label previews main draft',
+    )
+    assert.equal(result.pullBtnText, '带入格子')
+    assert.equal(result.pushAction, 'push')
+    assert.equal(result.pushBtnText, '送到主框')
+    assert.equal(result.pulls, 1, 'only the pull button fired onPull')
+    assert.equal(result.pushes, 1, 'only the push button fired onPush')
+    assert.equal(result.hiddenSame, true, 'identical drafts hide the row')
+    assert.equal(result.hiddenEmpty, true, 'both empty hides the row')
+    assert.ok(result.blockedText.includes('未导入'), 'the blocked notice renders')
+    assert.equal(result.pullBlockedStatus, false, 'a push notice does not show on a pull row')
+  })
+
+  it('clears a push failure notice once the main draft changes and never revives it on return to push', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const root = document.createElement('div')
+        root.style.height = '320px'
+        root.style.display = 'flex'
+        root.style.flexDirection = 'column'
+        document.body.append(root)
+        let inputSnap = { draft: '' }
+        const listeners = new Set()
+        const setMainDraft = (next) => {
+          inputSnap = { draft: next }
+          for (const listener of listeners) listener()
+        }
+        const inputState = {
+          subscribe: (cb) => {
+            listeners.add(cb)
+            return () => listeners.delete(cb)
+          },
+          getSnapshot: () => inputSnap,
+        }
+        const sid = 's-mirror-notice-regression'
+        const storageKey = 'dsws.draft.' + sid
+        localStorage.removeItem(storageKey)
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: async () => ({ ok: true }),
+          },
+          eventSource: {
+            subscribe: () => () => {},
+            getSnapshot: () => eventSnap,
+          },
+        }
+        const catalog = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, running: false } },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalog },
+          scope: () => ({ sessionId: sid }),
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        const conversation = {
+          input: {
+            for: () => ({ state: inputState }),
+            requestDraftInitialization: () => 'preserved',
+          },
+        }
+        try {
+          window.__dswsTest.render('cellView', root, {
+            sessions,
+            sessionId: sid,
+            fileUpload: null,
+            remote: null,
+            readBusyEnter: () => false,
+            active: true,
+            stopSequenceMs: 500,
+            getConversation: () => conversation,
+          })
+          await new Promise((done) => setTimeout(done, 150))
+          const textarea = root.querySelector('textarea')
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          setValue.call(textarea, 'cell unsent draft')
+          textarea.dispatchEvent(new Event('input', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 80))
+
+          // Failed push shows the blocked notice on the push bar.
+          root.querySelector('[data-dsws-mirror-action="push"]')?.click()
+          await new Promise((done) => setTimeout(done, 80))
+          const afterFailedPush = {
+            mode: root.querySelector('[data-dsws-mirror]')?.getAttribute('data-dsws-mirror') ?? '',
+            notice: root.querySelector('[data-dsws-mirror] [role="status"]')?.textContent ?? '',
+          }
+
+          // Main composer gains text -> switches to pull and clears mirrorNotice.
+          setMainDraft('draft in main composer')
+          await new Promise((done) => setTimeout(done, 80))
+          const duringPull = {
+            mode: root.querySelector('[data-dsws-mirror]')?.getAttribute('data-dsws-mirror') ?? '',
+            notice: root.querySelector('[data-dsws-mirror] [role="status"]')?.textContent ?? '',
+          }
+
+          // Main composer clears -> switches back to push; old failure notice must stay gone.
+          setMainDraft('')
+          await new Promise((done) => setTimeout(done, 80))
+          const backToPush = {
+            mode: root.querySelector('[data-dsws-mirror]')?.getAttribute('data-dsws-mirror') ?? '',
+            notice: root.querySelector('[data-dsws-mirror] [role="status"]')?.textContent ?? '',
+          }
+          return { afterFailedPush, duringPull, backToPush }
+        } finally {
+          window.__dswsTest.unmount(root)
+          localStorage.removeItem(storageKey)
+          root.remove()
+        }
+      })()`,
+    )
+    const leftover = await evaluate(
+      page,
+      `localStorage.getItem('dsws.draft.s-mirror-notice-regression')`,
+    )
+    assert.equal(leftover, null, 'regression test must clean up its persisted draft key')
+    assert.equal(result.afterFailedPush.mode, 'push')
+    assert.ok(result.afterFailedPush.notice.includes('未导入'))
+    assert.equal(result.duringPull.mode, 'pull')
+    assert.equal(result.duringPull.notice, '')
+    assert.equal(result.backToPush.mode, 'push')
+    assert.equal(result.backToPush.notice, '')
+  })
+
+  it('keeps Session B draft intact when Session A settles a delayed send after tile switch', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const sidA = 's-switch-send-a'
+        const sidB = 's-switch-send-b'
+        const keyA = 'dsws.draft.' + sidA
+        const keyB = 'dsws.draft.' + sidB
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem(keyA)
+        localStorage.setItem(keyB, 'draft belonging to B')
+        const root = document.createElement('div')
+        root.style.width = '420px'
+        root.style.height = '320px'
+        document.body.append(root)
+        let resolvePromptA = null
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sidA, sidB],
+          byId: {
+            [sidA]: { id: sidA, title: 'Session A', running: false },
+            [sidB]: { id: sidB, title: 'Session B', running: false },
+          },
+        }
+        const eventSnap = { entries: [] }
+        const snaps = new Map([
+          [sidA, { running: false }],
+          [sidB, { running: false }],
+        ])
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          retain: (id) => ({
+            ready: Promise.resolve({
+              session: {
+                sessionId: id,
+                subscribe: () => () => {},
+                getSnapshot: () => snaps.get(id),
+                prompt: () =>
+                  id === sidA
+                    ? new Promise((resolve) => {
+                        resolvePromptA = resolve
+                      })
+                    : Promise.resolve({ ok: true }),
+              },
+              eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+            }),
+            release: () => {},
+          }),
+        }
+        const renderTile = (sid) =>
+          window.__dswsTest.render('splitCell', root, {
+            index: 0,
+            cell: { t: 'session', id: sid },
+            sessions,
+            fileUpload: null,
+            uiSession: null,
+            remote: undefined,
+            readBusyEnter: () => false,
+            getConversation: () => undefined,
+            sessionItems: [catalogSnap.byId[sidA], catalogSnap.byId[sidB]],
+            pickable: [],
+            workspaceItems: [],
+            projectById: new Map(),
+            sessionsOfWorkspace: () => [],
+            ready: true,
+            creating: false,
+            createError: '',
+            onNewChat: () => {},
+            active: true,
+            stopSequenceMs: 500,
+            dragOver: false,
+            zoom: 1,
+            frozen: false,
+            cellStyle: { display: 'flex', flexDirection: 'column', height: '100%' },
+            headerStyle: { display: 'flex', alignItems: 'center' },
+            onActivate: () => {},
+            onDragOverCell: () => {},
+            onDragLeaveCell: () => {},
+            onDropCell: () => {},
+            onPick: () => {},
+            onZoom: () => {},
+          })
+        try {
+          renderTile(sidA)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(root.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const areaA = root.querySelector('textarea')
+          setValue.call(areaA, 'prompt from A')
+          areaA.dispatchEvent(new Event('input', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 50))
+          root.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 50))
+
+          // Rebind the tile from A to B before A's prompt settles.
+          renderTile(sidB)
+          for (let i = 0; i < 20; i += 1) {
+            if (root.querySelector('textarea')?.value === 'draft belonging to B') break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const bBeforeSettle = root.querySelector('textarea')?.value ?? ''
+
+          // Resolve A's in-flight prompt: B's draft must stay intact, while A's sent draft clears.
+          resolvePromptA?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 100))
+          const bAfterSettle = root.querySelector('textarea')?.value ?? ''
+          const storedA = localStorage.getItem(keyA)
+          return { bBeforeSettle, bAfterSettle, storedA }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem(keyA)
+          localStorage.removeItem(keyB)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.bBeforeSettle, 'draft belonging to B')
+    assert.equal(result.bAfterSettle, 'draft belonging to B')
+    assert.equal(result.storedA, null)
+  })
+
+  it('locks mirror buttons while sending and preserves newer revisions and multi-tile sync', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const sid = 's-mirror-lock-sync'
+        const key = 'dsws.draft.' + sid
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem(key)
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        root1.style.height = '320px'
+        root2.style.height = '320px'
+        document.body.append(root1, root2)
+        let resolvePrompt = null
+        let inputSnap = { draft: 'main text waiting to pull' }
+        const inputState = { subscribe: () => () => {}, getSnapshot: () => inputSnap }
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, title: 'Shared Session', running: false } },
+        }
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            sessionId: sid,
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: () =>
+              new Promise((resolve) => {
+                resolvePrompt = resolve
+              }),
+          },
+          eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          scope: () => ({ sessionId: sid }),
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        const conversation = {
+          input: {
+            for: () => ({ state: inputState }),
+            requestDraftInitialization: () => 'applied',
+          },
+        }
+        const props = {
+          sessions,
+          sessionId: sid,
+          fileUpload: null,
+          remote: undefined,
+          readBusyEnter: () => false,
+          active: true,
+          stopSequenceMs: 500,
+          getConversation: () => conversation,
+        }
+        try {
+          window.__dswsTest.render('cellView', root1, props)
+          window.__dswsTest.render('cellView', root2, props)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(root1.querySelector('textarea')) && Boolean(root2.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const typeIn = (el, text) => {
+            const area = el.querySelector('textarea')
+            setValue.call(area, text)
+            area.dispatchEvent(new Event('input', { bubbles: true }))
+          }
+
+          // Multi-tile live sync: typing in tile 1 syncs to tile 2.
+          typeIn(root1, 'initial prompt')
+          await new Promise((done) => setTimeout(done, 50))
+          const syncedToTile2 = root2.querySelector('textarea')?.value ?? ''
+
+          // Start delayed send in tile 1 -> mirror pull button must disable and ignore clicks.
+          root1.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 50))
+          const mirrorBtn = root1.querySelector('[data-dsws-mirror-action]')
+          const disabledDuringSend = mirrorBtn?.disabled === true
+          mirrorBtn?.click()
+          await new Promise((done) => setTimeout(done, 40))
+          const textAfterBlockedPull = root1.querySelector('textarea')?.value ?? ''
+
+          // A newer revision written from tile 2 while tile 1's send is in flight must survive settlement.
+          typeIn(root2, 'newer draft from sibling')
+          await new Promise((done) => setTimeout(done, 50))
+          resolvePrompt?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 80))
+          const textAfterOldSend = root1.querySelector('textarea')?.value ?? ''
+
+          // Unmounting tile 1 (which held an older pending debounce) must not overwrite tile 2's newer text.
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          const persistedAfterUnmount = localStorage.getItem(key)
+          return {
+            syncedToTile2,
+            disabledDuringSend,
+            textAfterBlockedPull,
+            textAfterOldSend,
+            persistedAfterUnmount,
+          }
+        } finally {
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem(key)
+          root1.remove()
+          root2.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.syncedToTile2, 'initial prompt')
+    assert.equal(result.disabledDuringSend, true)
+    assert.equal(result.textAfterBlockedPull, 'initial prompt')
+    assert.equal(result.textAfterOldSend, 'newer draft from sibling')
+    assert.equal(result.persistedAfterUnmount, 'newer draft from sibling')
+  })
+
+  it('keeps new Composer sending lock when an unmounted Composer settles, and survives storage write failure', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        // Part 1: old Composer unmounts during delayed send, new Composer starts sending,
+        // old Composer settles -> old finally must NOT unlock new Composer's sending state.
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        document.body.append(root1, root2)
+        let sendingState = false
+        const onSendingChange = (next) => { sendingState = next }
+        let resolveOld = null
+        let resolveNew = null
+        const makeSession = (save) => ({
+          sessionId: 's-lock',
+          prompt: () => new Promise((resolve) => save(resolve)),
+        })
+        const common = {
+          text: 'hello',
+          onText: () => {},
+          onSendingChange,
+          running: false,
+          active: true,
+          stoppable: false,
+          stopSequenceMs: 500,
+          fileUpload: null,
+          occupancy: null,
+          controls: null,
+          metaError: '',
+          remote: undefined,
+          readBusyEnter: () => false,
+          readRunning: () => false,
+        }
+
+        // Part 2: storage.setItem throws during flush, remounted CellView still reads latest in-memory draft.
+        const sid = 's-storage-fail'
+        const key = 'dsws.draft.' + sid
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem(key)
+        const cellRoot = document.createElement('div')
+        cellRoot.style.height = '300px'
+        document.body.append(cellRoot)
+        const origSetItem = Storage.prototype.setItem
+        try {
+          window.__dswsTest.render('composer', root1, { ...common, session: makeSession((r) => { resolveOld = r }) })
+          await new Promise((done) => setTimeout(done, 60))
+          root1.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 40))
+          const lockedByOld = sendingState
+
+          // Unmount old Composer, mount new Composer and start a new send.
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.render('composer', root2, { ...common, session: makeSession((r) => { resolveNew = r }) })
+          await new Promise((done) => setTimeout(done, 60))
+          root2.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 40))
+          const lockedByNew = sendingState
+
+          // Old Composer's delayed send finally resolves -> must NOT flip sendingState to false!
+          resolveOld?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 60))
+          const stillLockedAfterOldSettle = sendingState
+          resolveNew?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 60))
+          const unlockedAfterNewSettle = sendingState
+
+          // Now verify storage write failure keeps in-memory draft across remount.
+          const catalogSnap = { phase: 'ready', ids: [sid], byId: { [sid]: { id: sid, title: 'S', running: false } } }
+          const sessionSnap = { running: false }
+          const eventSnap = { entries: [] }
+          const binding = {
+            session: { sessionId: sid, subscribe: () => () => {}, getSnapshot: () => sessionSnap, prompt: async () => ({ ok: true }) },
+            eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+          }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+          }
+          const cellProps = {
+            sessions,
+            sessionId: sid,
+            fileUpload: null,
+            remote: undefined,
+            readBusyEnter: () => false,
+            active: true,
+            stopSequenceMs: 500,
+            getConversation: () => undefined,
+          }
+          window.__dswsTest.render('cellView', cellRoot, cellProps)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(cellRoot.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          Storage.prototype.setItem = function (k, v) {
+            if (k === key) throw new Error('quota exceeded')
+            return origSetItem.call(this, k, v)
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const area = cellRoot.querySelector('textarea')
+          setValue.call(area, 'survives quota failure')
+          area.dispatchEvent(new Event('input', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 40))
+          // Unmount triggers flushDraft() which hits throwing setItem, then remount.
+          window.__dswsTest.unmount(cellRoot)
+          window.__dswsTest.render('cellView', cellRoot, cellProps)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(cellRoot.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const remountedText = cellRoot.querySelector('textarea')?.value ?? ''
+          return {
+            lockedByOld,
+            lockedByNew,
+            stillLockedAfterOldSettle,
+            unlockedAfterNewSettle,
+            remountedText,
+          }
+        } finally {
+          Storage.prototype.setItem = origSetItem
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          window.__dswsTest.unmount(cellRoot)
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem(key)
+          root1.remove()
+          root2.remove()
+          cellRoot.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.lockedByOld, true)
+    assert.equal(result.lockedByNew, true)
+    assert.equal(result.stillLockedAfterOldSettle, true)
+    assert.equal(result.unlockedAfterNewSettle, false)
+    assert.equal(result.remountedText, 'survives quota failure')
+  })
+
   it('scales the header by tile width but not by a manual zoom override', async () => {
     const result = await evaluate(
       page,

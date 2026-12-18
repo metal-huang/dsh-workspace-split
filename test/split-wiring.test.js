@@ -106,6 +106,32 @@ const WIRING = [
   // Picking a grid from the sidebar picker opens the split view when it is
   // closed; dropping the toggle leaves the choice applying to a hidden panel.
   'if (window.__dswsInSplit !== true) {',
+  // Main-draft mirror + per-Session draft persistence: the optional
+  // `conversation` service is threaded as a prop (never injected), the cell
+  // subscribes to the main draft, and push (cell -> main) goes through
+  // requestDraftInitialization (never setDraft). Deleting any one line silently
+  // disables the feature while the pure-module tests stay green.
+  'const getConversation = props.__getConversation',
+  '__getConversation: getConversation',
+  'getConversation: props.getConversation',
+  'onText: updateText',
+  'requestDraftInitialization?.(binding, {',
+  // Pull (main -> cell) writes only the local draft via updateText.
+  'const pullToCell = useCallback(',
+  // Push failure notice clears whenever mainDraft changes or push <-> pull switches.
+  'setMirrorNotice((current) => nextMirrorNotice(current, prev, next))',
+  // CellView/CellTitle keying + Composer unmount invalidation + sending lock on
+  // DraftMirrorBar + revision-guarded draft clear/sync across tiles.
+  'h(CellView, { key: sid, sessions, sessionId: sid,',
+  'latestSessionRef.current = null',
+  'disabled: sending,',
+  'clearDraftIfRevision(draftStorage, sessionId, expectedRev)',
+  'const readDraftRevision = useCallback(() => captureDraftRevision(sessionId), [sessionId])',
+  'clearSentDraft(captureDraftRevision(sessionId))',
+  'saveDraftIfCurrent(draftStorage, pending.sessionId, pending.text, pending.rev)',
+  'const unsubscribe = subscribeDraft(sessionId, ({ text }) => {',
+  'if (!aliveRef.current) return setSending(next) onSendingChange?.(next)',
+  'pruneDraftSync(archived, known)',
 ]
 
 describe('split-cell wiring', () => {
