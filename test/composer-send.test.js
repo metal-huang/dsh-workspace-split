@@ -195,6 +195,54 @@ describe('promptWhileCurrent mode resolution', () => {
   })
 })
 
+describe('promptWhileCurrent onAccepted', () => {
+  it('invokes onAccepted when the prompt succeeded even after rebind/unmount, but never when aborted in encode', async () => {
+    const prompted = deferred()
+    const oldSession = { prompt: async () => prompted.promise }
+    let current = oldSession
+    let accepted = 0
+    const pending = promptWhileCurrent(
+      oldSession,
+      () => current === oldSession,
+      async () => PARTS,
+      {
+        mode: 'queue',
+        onAccepted: () => {
+          accepted += 1
+        },
+      },
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    current = null
+    prompted.resolve({ ok: true })
+    assert.deepEqual(await pending, { action: 'stale' })
+    assert.equal(accepted, 1)
+
+    // Aborted during encoding never calls prompt or onAccepted.
+    const encoding = deferred()
+    let encodeAccepted = 0
+    let encodeCurrent = true
+    const encodePending = promptWhileCurrent(
+      { prompt: async () => ({ ok: true }) },
+      () => encodeCurrent,
+      async () => {
+        await encoding.promise
+        return PARTS
+      },
+      {
+        mode: 'queue',
+        onAccepted: () => {
+          encodeAccepted += 1
+        },
+      },
+    )
+    encodeCurrent = false
+    encoding.resolve()
+    assert.deepEqual(await encodePending, { action: 'stale' })
+    assert.equal(encodeAccepted, 0)
+  })
+})
+
 describe('sendMode', () => {
   it('steers only a running Session whose setting asks for it', () => {
     assert.equal(sendMode('steer', true), 'steer')

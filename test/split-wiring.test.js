@@ -120,6 +120,14 @@ const WIRING = [
   'const pullToCell = useCallback(',
   // Push failure notice clears whenever mainDraft changes or push <-> pull switches.
   'setMirrorNotice((current) => nextMirrorNotice(current, prev, next))',
+  // CellView/CellTitle keying + Composer unmount invalidation + sending lock on
+  // DraftMirrorBar + revision-guarded draft clear/sync across tiles.
+  'h(CellView, { key: sid, sessions, sessionId: sid,',
+  'latestSessionRef.current = null',
+  'disabled: sending,',
+  'clearDraftIfRevision(draftStorage, sessionId, expectedRev)',
+  'saveDraftIfCurrent(draftStorage, pending.sessionId, pending.text, pending.rev)',
+  'const unsubscribe = subscribeDraft(sessionId, ({ text }) => {',
 ]
 
 describe('split-cell wiring', () => {

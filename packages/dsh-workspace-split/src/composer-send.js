@@ -38,16 +38,32 @@ function modeAtSend(mode) {
   return queueMode(typeof mode === 'function' ? mode() : mode)
 }
 
+/** Unpack either a bare mode/resolver or `{ mode, onAccepted }` options. */
+function resolveSendOptions(mode) {
+  if (mode !== null && typeof mode === 'object') {
+    return { readMode: mode.mode, onAccepted: mode.onAccepted }
+  }
+  return { readMode: mode, onAccepted: undefined }
+}
+
+function settlePromptResult(result, isCurrentSession, onAccepted) {
+  if (result?.ok === true) onAccepted?.()
+  if (!isCurrentSession()) return { action: 'stale' }
+  if (result?.ok !== true) return { action: 'error', stage: 'prompt', error: result?.error }
+  return { action: 'sent' }
+}
+
 /**
  * Encode and send one prompt with the chosen mode while the tile still owns the
  * same Session.
  * @param session - Session face the composer is bound to.
  * @param isCurrentSession - identity guard checked before and after sending.
  * @param encode - builds the prompt parts.
- * @param mode - prompt mode, or a resolver evaluated at prompt time.
+ * @param mode - prompt mode, resolver, or `{ mode, onAccepted }`.
  * @returns settled outcome for the composer's draft and error handling.
  */
 export async function promptWhileCurrent(session, isCurrentSession, encode, mode) {
+  const { readMode, onAccepted } = resolveSendOptions(mode)
   let parts
   try {
     parts = await encode()
@@ -58,12 +74,10 @@ export async function promptWhileCurrent(session, isCurrentSession, encode, mode
   if (!isCurrentSession()) return { action: 'stale' }
   let result
   try {
-    result = await session.prompt(parts, modeAtSend(mode))
+    result = await session.prompt(parts, modeAtSend(readMode))
   } catch (error) {
     return isCurrentSession() ? { action: 'error', stage: 'prompt', error } : { action: 'stale' }
   }
 
-  if (!isCurrentSession()) return { action: 'stale' }
-  if (result?.ok !== true) return { action: 'error', stage: 'prompt', error: result?.error }
-  return { action: 'sent' }
+  return settlePromptResult(result, isCurrentSession, onAccepted)
 }

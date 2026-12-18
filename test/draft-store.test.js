@@ -13,9 +13,16 @@ import { describe, it } from 'node:test'
 import {
   browserStorage,
   clearDraft,
+  clearDraftIfRevision,
   draftKey,
+  draftRevision,
   loadDraft,
+  notifyDraft,
+  readLiveDraft,
+  resetDraftSync,
   saveDraft,
+  saveDraftIfCurrent,
+  subscribeDraft,
 } from '../packages/dsh-workspace-split/src/draft-store.js'
 
 /** Minimal in-memory Storage: enough of the interface the module touches. */
@@ -131,5 +138,55 @@ describe('clearDraft', () => {
 describe('browserStorage', () => {
   it('returns undefined outside a browser', () => {
     assert.equal(browserStorage(), undefined)
+  })
+})
+
+describe('in-tab draft revision sync', () => {
+  it('notifies sibling tiles and rejects stale debounced/unmount flushes', () => {
+    resetDraftSync()
+    const storage = memoryStorage()
+    const seen = []
+    const unsub = subscribeDraft('s1', (update) => seen.push(update))
+
+    const rev1 = notifyDraft('s1', 'old draft')
+    assert.equal(readLiveDraft(storage, 's1'), 'old draft')
+    const rev2 = notifyDraft('s1', 'newer draft')
+    assert.equal(draftRevision('s1'), rev2)
+    assert.deepEqual(seen, [
+      { text: 'old draft', rev: rev1 },
+      { text: 'newer draft', rev: rev2 },
+    ])
+
+    // Stale flush from an older tile must not overwrite storage with old text.
+    assert.equal(saveDraftIfCurrent(storage, 's1', 'old draft', rev1), false)
+    assert.equal(loadDraft(storage, 's1'), '')
+    assert.equal(saveDraftIfCurrent(storage, 's1', 'newer draft', rev2), true)
+    assert.equal(loadDraft(storage, 's1'), 'newer draft')
+
+    unsub()
+    resetDraftSync()
+  })
+
+  it('clears a sent draft only when its revision still matches', () => {
+    resetDraftSync()
+    const storage = memoryStorage()
+    const sendRev = notifyDraft('s1', 'prompt text')
+    saveDraftIfCurrent(storage, 's1', 'prompt text', sendRev)
+
+    // A newer revision written while the send was in flight wins over the old clear.
+    const newerRev = notifyDraft('s1', 'fresh draft')
+    saveDraftIfCurrent(storage, 's1', 'fresh draft', newerRev)
+    assert.equal(clearDraftIfRevision(storage, 's1', sendRev), false)
+    assert.equal(loadDraft(storage, 's1'), 'fresh draft')
+
+    // Clearing at the matching revision removes storage and notifies subscribers.
+    const updates = []
+    const unsub = subscribeDraft('s1', (update) => updates.push(update))
+    assert.equal(clearDraftIfRevision(storage, 's1', newerRev), true)
+    assert.equal(loadDraft(storage, 's1'), '')
+    assert.equal(updates.at(-1)?.text, '')
+
+    unsub()
+    resetDraftSync()
   })
 })

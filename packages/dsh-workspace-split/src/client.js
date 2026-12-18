@@ -108,7 +108,16 @@ import { nativeSyncTarget } from './native-context.js'
 import { acknowledgeUnread } from './unread.js'
 
 // ---------- per-Session draft persistence + main-draft mirror ----------
-import { browserStorage, clearDraft, loadDraft, saveDraft } from './draft-store.js'
+import {
+  browserStorage,
+  clearDraftIfRevision,
+  draftRevision,
+  notifyDraft,
+  readLiveDraft,
+  resetDraftSync,
+  saveDraftIfCurrent,
+  subscribeDraft,
+} from './draft-store.js'
 import {
   cellContainsMain,
   mirrorAction,
@@ -2457,8 +2466,26 @@ function Composer(props) {
     remote,
     readBusyEnter,
     readRunning,
+    onSendingChange,
+    readDraftRevision,
+    clearSentDraft,
   } = props
   const [sending, setSending] = useState(false)
+  const aliveRef = useRef(true)
+  useLayoutEffect(() => {
+    aliveRef.current = true
+    return () => {
+      aliveRef.current = false
+      onSendingChange?.(false)
+    }
+  }, [onSendingChange])
+  const updateSending = useCallback(
+    (next) => {
+      if (aliveRef.current) setSending(next)
+      onSendingChange?.(next)
+    },
+    [onSendingChange],
+  )
   const [stopping, setStopping] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [focused, setFocused] = useState(false)
@@ -2491,6 +2518,14 @@ function Composer(props) {
   useLayoutEffect(() => {
     latestSessionRef.current = session
   }, [session])
+  // Invalidate identity on unmount so in-flight encoding/prompt settlement
+  // never submits after unmount or clears a newly bound Session's draft.
+  useLayoutEffect(
+    () => () => {
+      latestSessionRef.current = null
+    },
+    [],
+  )
   // Resolve the mode at prompt time: the Session can start or finish a turn
   // while image parts encode, and the Host setting can change between renders.
   const readSendMode = useCallback(
@@ -2556,16 +2591,17 @@ function Composer(props) {
   const send = useCallback(async () => {
     if (session === undefined || session === null || sending) return
     const isCurrentSession = () => latestSessionRef.current === session
+    const sendRev = readDraftRevision?.()
     const line = parseSlashLine(text)
     if (line !== null) {
       const hasAttachments = images.length > 0 || files.length > 0
-      setSending(true)
+      updateSending(true)
       setError('')
       let admission
       try {
         admission = await admitSlashLine(session, remote.skills, text.trim(), hasAttachments)
       } finally {
-        setSending(false)
+        updateSending(false)
       }
       // Do not clear a new Session's draft, show an old error, or send to the
       // old Session after the tile was rebound during admission.
@@ -2579,8 +2615,11 @@ function Composer(props) {
         return
       }
       if (admission.action === 'command') {
-        onText('')
-        setExpanded(false)
+        const cleared = clearSentDraft ? clearSentDraft(sendRev) : true
+        if (cleared) {
+          if (!clearSentDraft) onText('')
+          setExpanded(false)
+        }
         return
       }
       if (admission.action === 'unknown-command') {
@@ -2595,8 +2634,9 @@ function Composer(props) {
     }
     if (uploading || failed !== undefined) return
     if (text.trim() === '' && images.length === 0 && files.length === 0) return
-    setSending(true)
+    updateSending(true)
     setError('')
+    let cleared = false
     let outcome
     try {
       outcome = await promptWhileCurrent(
@@ -2608,10 +2648,15 @@ function Composer(props) {
           )
           return buildPromptParts(text, encoded, fileParts)
         },
-        readSendMode,
+        {
+          mode: readSendMode,
+          onAccepted: () => {
+            cleared = clearSentDraft ? clearSentDraft(sendRev) : true
+          },
+        },
       )
     } finally {
-      setSending(false)
+      updateSending(false)
     }
     if (outcome.action === 'stale') return
     if (outcome.action === 'error') {
@@ -2625,8 +2670,8 @@ function Composer(props) {
     }
     clearImages()
     clearFiles()
-    onText('')
-    setExpanded(false)
+    if (cleared && !clearSentDraft) onText('')
+    if (cleared) setExpanded(false)
     textareaRef.current?.focus()
   }, [
     session,
@@ -2642,6 +2687,9 @@ function Composer(props) {
     setError,
     clearImages,
     clearFiles,
+    updateSending,
+    readDraftRevision,
+    clearSentDraft,
   ])
 
   const stop = useCallback(async () => {
@@ -4273,8 +4321,23 @@ const mirrorStyles = {
  * composer and a push never uses setDraft.
  * @param props - mainDraft, cellDraft, onPull, onPush, and an optional blocked notice.
  */
+function mirrorButtonProps(action, disabled, onPull, onPush) {
+  const pull = action === 'pull'
+  return {
+    type: 'button',
+    disabled,
+    style: {
+      ...mirrorStyles.button,
+      cursor: disabled ? 'default' : 'pointer',
+      opacity: disabled ? 0.5 : 1,
+    },
+    'data-dsws-mirror-action': action,
+    onClick: disabled ? undefined : pull ? onPull : onPush,
+  }
+}
+
 function DraftMirrorBar(props) {
-  const { mainDraft, cellDraft, onPull, onPush, blocked } = props
+  const { mainDraft, cellDraft, onPull, onPush, blocked, disabled = false } = props
   const action = mirrorAction(mainDraft, cellDraft)
   if (action === null) return null
   const pull = action === 'pull'
@@ -4291,12 +4354,7 @@ function DraftMirrorBar(props) {
     ),
     h(
       'button',
-      {
-        type: 'button',
-        style: { ...mirrorStyles.button, cursor: 'pointer' },
-        'data-dsws-mirror-action': action,
-        onClick: pull ? onPull : onPush,
-      },
+      mirrorButtonProps(action, disabled, onPull, onPush),
       t(pull ? 'composer.mirror.pull' : 'composer.mirror.push'),
     ),
     !pull && blocked !== ''
@@ -4321,15 +4379,20 @@ function CellView(props) {
   const [error, setError] = useState(null)
   const [inputText, setInputText] = useState('')
   const [mirrorNotice, setMirrorNotice] = useState('')
+  const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
+  const onSendingChange = useCallback((next) => {
+    sendingRef.current = next
+    setSending(next)
+  }, [])
   const [retry, setRetry] = useState(0)
   const refRef = useRef(null)
   const openTimerRef = useRef(null)
   const bodyRef = useRef(null)
 
-  // Per-Session draft persistence. The text lives in this component, but the
-  // component is reused when a tile is rebound, so the saved draft is keyed by
-  // Session and reloaded whenever the Session changes: the previous Session's
-  // text never leaks into the next, and a reload restores what was typed.
+  // Per-Session draft persistence with in-tab revision sync so sibling tiles
+  // showing the same Session never overwrite each other's newer edits, and a
+  // delayed send callback clears only the exact revision it submitted.
   const draftStorage = useMemo(() => browserStorage(), [])
   const saveTimerRef = useRef(null)
   const pendingSaveRef = useRef(null)
@@ -4340,12 +4403,21 @@ function CellView(props) {
     }
     const pending = pendingSaveRef.current
     pendingSaveRef.current = null
-    if (pending !== null) saveDraft(draftStorage, pending.sessionId, pending.text)
+    if (pending !== null) {
+      saveDraftIfCurrent(draftStorage, pending.sessionId, pending.text, pending.rev)
+    }
   }, [draftStorage])
   useEffect(() => {
-    setInputText(sessionId ? loadDraft(draftStorage, sessionId) : '')
+    setInputText(sessionId ? readLiveDraft(draftStorage, sessionId) : '')
     setMirrorNotice('')
-    return flushDraft
+    const unsubscribe = subscribeDraft(sessionId, ({ text }) => {
+      setInputText(text)
+      setMirrorNotice('')
+    })
+    return () => {
+      unsubscribe()
+      flushDraft()
+    }
   }, [sessionId, draftStorage, flushDraft])
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
@@ -4365,7 +4437,8 @@ function CellView(props) {
       setInputText(next)
       setMirrorNotice('')
       if (!sessionId) return
-      pendingSaveRef.current = { sessionId, text: next }
+      const rev = notifyDraft(sessionId, next)
+      pendingSaveRef.current = { sessionId, text: next, rev }
       if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current)
       saveTimerRef.current = setTimeout(() => {
         saveTimerRef.current = null
@@ -4373,6 +4446,20 @@ function CellView(props) {
       }, DRAFT_SAVE_DEBOUNCE_MS)
     },
     [sessionId, flushDraft],
+  )
+  const readDraftRevision = useCallback(() => draftRevision(sessionId), [sessionId])
+  const clearSentDraft = useCallback(
+    (expectedRev) => {
+      if (!sessionId) return true
+      if (!clearDraftIfRevision(draftStorage, sessionId, expectedRev)) return false
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      pendingSaveRef.current = null
+      return true
+    },
+    [draftStorage, sessionId],
   )
 
   // Main-composer mirror: the plain-text draft the native composer holds for
@@ -4396,6 +4483,7 @@ function CellView(props) {
   // Idempotent: if the cell already carries the main text as a whole segment, a
   // repeat click (or a stale button) appends nothing.
   const pullToCell = useCallback(() => {
+    if (sendingRef.current) return
     if (mainDraft.trim() === '' || cellContainsMain(inputText, mainDraft)) return
     const prefix = inputText.trim() === '' ? '' : `${inputText}\n\n`
     setMirrorNotice('')
@@ -4406,6 +4494,7 @@ function CellView(props) {
   // The three failure modes get distinct copy: unavailable service, main already
   // has content, and a busy/blocked input.
   const pushToMain = useCallback(() => {
+    if (sendingRef.current) return
     if (binding === null || inputText.trim() === '') return
     let result
     try {
@@ -4420,13 +4509,12 @@ function CellView(props) {
     const failureKey = pushOutcomeMessageKey(result)
     if (failureKey === null) {
       // The main input adopted our text; the cell no longer needs a copy.
+      clearSentDraft(draftRevision(sessionId))
       setMirrorNotice('')
-      updateText('')
-      clearDraft(draftStorage, sessionId)
     } else {
       setMirrorNotice(t(failureKey))
     }
-  }, [binding, inputText, getConversation, updateText, draftStorage, sessionId])
+  }, [binding, inputText, getConversation, clearSentDraft, sessionId])
 
   // Wait until the session appears in the host catalog before retaining.
   const catalogSubscribe = useCallback((cb) => sessions.list.subscribe(cb), [sessions])
@@ -4678,6 +4766,7 @@ function CellView(props) {
       onPull: pullToCell,
       onPush: pushToMain,
       blocked: mirrorNotice,
+      disabled: sending,
     }),
     h(PendingSeat, {
       pending,
@@ -4686,6 +4775,9 @@ function CellView(props) {
         session: binding.session,
         text: inputText,
         onText: updateText,
+        onSendingChange,
+        readDraftRevision,
+        clearSentDraft,
         running,
         active,
         stoppable,
@@ -6225,27 +6317,7 @@ function SplitCell(props) {
             },
             'data-dsws-header': 'true',
           },
-          sess
-            ? h(CellTitle, {
-                sessions,
-                sessionId: sess.id,
-                title: sess.blank
-                  ? t('split.chat.new')
-                  : sess.displayTitle || sess.title || sess.id.slice(0, 8),
-                running: sess.running,
-                project: projectTitle,
-              })
-            : h(
-                'span',
-                {
-                  style: {
-                    flex: '1 1 auto',
-                    color: 'var(--dsw-alias-label-caption, #999)',
-                    whiteSpace: 'nowrap',
-                  },
-                },
-                t('split.cell.empty.placeholder', { n: index + 1 }),
-              ),
+          h(CellHeaderTitle, { sess, sessions, projectTitle, index }),
           sid === null ? null : h(SessionPicker, pickerProps),
           sid === null ? null : h(NewChatButton, { creating, onClick: onNewChat }),
         ),
@@ -6265,6 +6337,7 @@ function SplitCell(props) {
             onNewChat,
           })
         : h(CellView, {
+            key: sid,
             sessions,
             sessionId: sid,
             fileUpload,
@@ -6275,6 +6348,34 @@ function SplitCell(props) {
             stopSequenceMs,
           }),
     ),
+  )
+}
+
+/** Header title: the Session's name (keyed by Session id), or the empty slot label. */
+function CellHeaderTitle(props) {
+  const { sess, sessions, projectTitle, index } = props
+  if (sess) {
+    return h(CellTitle, {
+      key: sess.id,
+      sessions,
+      sessionId: sess.id,
+      title: sess.blank
+        ? t('split.chat.new')
+        : sess.displayTitle || sess.title || sess.id.slice(0, 8),
+      running: sess.running,
+      project: projectTitle,
+    })
+  }
+  return h(
+    'span',
+    {
+      style: {
+        flex: '1 1 auto',
+        color: 'var(--dsw-alias-label-caption, #999)',
+        whiteSpace: 'nowrap',
+      },
+    },
+    t('split.cell.empty.placeholder', { n: index + 1 }),
   )
 }
 
@@ -6719,6 +6820,7 @@ if (
     drafts: DraftImageStrip,
     mirror: DraftMirrorBar,
     cellView: CellView,
+    splitCell: SplitCell,
     picker: SessionPicker,
     empty: EmptyCell,
     creationError: CreationNotice,
@@ -6743,5 +6845,7 @@ if (
         roots.delete(node)
       }
     },
+    resetDraftSync,
+    notifyDraft,
   }
 }

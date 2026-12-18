@@ -811,6 +811,249 @@ describe('split composer parity (headless DSH)', { skip }, () => {
     assert.equal(result.backToPush.notice, '')
   })
 
+  it('keeps Session B draft intact when Session A settles a delayed send after tile switch', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const sidA = 's-switch-send-a'
+        const sidB = 's-switch-send-b'
+        const keyA = 'dsws.draft.' + sidA
+        const keyB = 'dsws.draft.' + sidB
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem(keyA)
+        localStorage.setItem(keyB, 'draft belonging to B')
+        const root = document.createElement('div')
+        root.style.width = '420px'
+        root.style.height = '320px'
+        document.body.append(root)
+        let resolvePromptA = null
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sidA, sidB],
+          byId: {
+            [sidA]: { id: sidA, title: 'Session A', running: false },
+            [sidB]: { id: sidB, title: 'Session B', running: false },
+          },
+        }
+        const eventSnap = { entries: [] }
+        const snaps = new Map([
+          [sidA, { running: false }],
+          [sidB, { running: false }],
+        ])
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          retain: (id) => ({
+            ready: Promise.resolve({
+              session: {
+                sessionId: id,
+                subscribe: () => () => {},
+                getSnapshot: () => snaps.get(id),
+                prompt: () =>
+                  id === sidA
+                    ? new Promise((resolve) => {
+                        resolvePromptA = resolve
+                      })
+                    : Promise.resolve({ ok: true }),
+              },
+              eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+            }),
+            release: () => {},
+          }),
+        }
+        const renderTile = (sid) =>
+          window.__dswsTest.render('splitCell', root, {
+            index: 0,
+            cell: { t: 'session', id: sid },
+            sessions,
+            fileUpload: null,
+            uiSession: null,
+            remote: undefined,
+            readBusyEnter: () => false,
+            getConversation: () => undefined,
+            sessionItems: [catalogSnap.byId[sidA], catalogSnap.byId[sidB]],
+            pickable: [],
+            workspaceItems: [],
+            projectById: new Map(),
+            sessionsOfWorkspace: () => [],
+            ready: true,
+            creating: false,
+            createError: '',
+            onNewChat: () => {},
+            active: true,
+            stopSequenceMs: 500,
+            dragOver: false,
+            zoom: 1,
+            frozen: false,
+            cellStyle: { display: 'flex', flexDirection: 'column', height: '100%' },
+            headerStyle: { display: 'flex', alignItems: 'center' },
+            onActivate: () => {},
+            onDragOverCell: () => {},
+            onDragLeaveCell: () => {},
+            onDropCell: () => {},
+            onPick: () => {},
+            onZoom: () => {},
+          })
+        try {
+          renderTile(sidA)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(root.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const areaA = root.querySelector('textarea')
+          setValue.call(areaA, 'prompt from A')
+          areaA.dispatchEvent(new Event('input', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 50))
+          root.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 50))
+
+          // Rebind the tile from A to B before A's prompt settles.
+          renderTile(sidB)
+          for (let i = 0; i < 20; i += 1) {
+            if (root.querySelector('textarea')?.value === 'draft belonging to B') break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const bBeforeSettle = root.querySelector('textarea')?.value ?? ''
+
+          // Resolve A's in-flight prompt: B's draft must stay intact, while A's sent draft clears.
+          resolvePromptA?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 100))
+          const bAfterSettle = root.querySelector('textarea')?.value ?? ''
+          const storedA = localStorage.getItem(keyA)
+          return { bBeforeSettle, bAfterSettle, storedA }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem(keyA)
+          localStorage.removeItem(keyB)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.bBeforeSettle, 'draft belonging to B')
+    assert.equal(result.bAfterSettle, 'draft belonging to B')
+    assert.equal(result.storedA, null)
+  })
+
+  it('locks mirror buttons while sending and preserves newer revisions and multi-tile sync', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const sid = 's-mirror-lock-sync'
+        const key = 'dsws.draft.' + sid
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem(key)
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        root1.style.height = '320px'
+        root2.style.height = '320px'
+        document.body.append(root1, root2)
+        let resolvePrompt = null
+        let inputSnap = { draft: 'main text waiting to pull' }
+        const inputState = { subscribe: () => () => {}, getSnapshot: () => inputSnap }
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, title: 'Shared Session', running: false } },
+        }
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            sessionId: sid,
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: () =>
+              new Promise((resolve) => {
+                resolvePrompt = resolve
+              }),
+          },
+          eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          scope: () => ({ sessionId: sid }),
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        const conversation = {
+          input: {
+            for: () => ({ state: inputState }),
+            requestDraftInitialization: () => 'applied',
+          },
+        }
+        const props = {
+          sessions,
+          sessionId: sid,
+          fileUpload: null,
+          remote: undefined,
+          readBusyEnter: () => false,
+          active: true,
+          stopSequenceMs: 500,
+          getConversation: () => conversation,
+        }
+        try {
+          window.__dswsTest.render('cellView', root1, props)
+          window.__dswsTest.render('cellView', root2, props)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(root1.querySelector('textarea')) && Boolean(root2.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const typeIn = (el, text) => {
+            const area = el.querySelector('textarea')
+            setValue.call(area, text)
+            area.dispatchEvent(new Event('input', { bubbles: true }))
+          }
+
+          // Multi-tile live sync: typing in tile 1 syncs to tile 2.
+          typeIn(root1, 'initial prompt')
+          await new Promise((done) => setTimeout(done, 50))
+          const syncedToTile2 = root2.querySelector('textarea')?.value ?? ''
+
+          // Start delayed send in tile 1 -> mirror pull button must disable and ignore clicks.
+          root1.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 50))
+          const mirrorBtn = root1.querySelector('[data-dsws-mirror-action]')
+          const disabledDuringSend = mirrorBtn?.disabled === true
+          mirrorBtn?.click()
+          await new Promise((done) => setTimeout(done, 40))
+          const textAfterBlockedPull = root1.querySelector('textarea')?.value ?? ''
+
+          // A newer revision written from tile 2 while tile 1's send is in flight must survive settlement.
+          typeIn(root2, 'newer draft from sibling')
+          await new Promise((done) => setTimeout(done, 50))
+          resolvePrompt?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 80))
+          const textAfterOldSend = root1.querySelector('textarea')?.value ?? ''
+
+          // Unmounting tile 1 (which held an older pending debounce) must not overwrite tile 2's newer text.
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          const persistedAfterUnmount = localStorage.getItem(key)
+          return {
+            syncedToTile2,
+            disabledDuringSend,
+            textAfterBlockedPull,
+            textAfterOldSend,
+            persistedAfterUnmount,
+          }
+        } finally {
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem(key)
+          root1.remove()
+          root2.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.syncedToTile2, 'initial prompt')
+    assert.equal(result.disabledDuringSend, true)
+    assert.equal(result.textAfterBlockedPull, 'initial prompt')
+    assert.equal(result.textAfterOldSend, 'newer draft from sibling')
+    assert.equal(result.persistedAfterUnmount, 'newer draft from sibling')
+  })
+
   it('scales the header by tile width but not by a manual zoom override', async () => {
     const result = await evaluate(
       page,

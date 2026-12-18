@@ -98,3 +98,118 @@ export function browserStorage() {
     return undefined
   }
 }
+
+// In-tab revision and pub/sub registry keyed by Session id.
+// Multiple tiles bound to the same Session share one monotonic revision so:
+// 1) live keystrokes stay synchronized across sibling tiles,
+// 2) a stale unmount/debounce flush cannot overwrite a newer revision, and
+// 3) a delayed send callback clears only the exact revision it submitted.
+const revisions = new Map()
+const pendingInTab = new Map()
+const subscribers = new Map()
+
+function validSessionId(sessionId) {
+  return typeof sessionId === 'string' && sessionId !== '' ? sessionId : null
+}
+
+/** Current monotonic in-tab draft revision for one Session (0 before any edit). */
+export function draftRevision(sessionId) {
+  const id = validSessionId(sessionId)
+  return id === null ? 0 : (revisions.get(id) ?? 0)
+}
+
+/**
+ * Subscribe to in-tab draft updates for one Session.
+ * @param sessionId - Session identity.
+ * @param listener - invoked with `{ text, rev }` whenever the draft changes.
+ * @returns unsubscribe callback.
+ */
+export function subscribeDraft(sessionId, listener) {
+  const id = validSessionId(sessionId)
+  if (id === null || typeof listener !== 'function') return () => {}
+  let set = subscribers.get(id)
+  if (set === undefined) {
+    set = new Set()
+    subscribers.set(id, set)
+  }
+  set.add(listener)
+  return () => {
+    set.delete(listener)
+    if (set.size === 0) subscribers.delete(id)
+  }
+}
+
+function emitDraft(id, text, rev) {
+  const set = subscribers.get(id)
+  if (set === undefined) return
+  for (const listener of [...set]) listener({ text, rev })
+}
+
+/**
+ * Publish a new in-tab draft text for `sessionId`, bumping its revision and
+ * notifying any sibling tiles bound to the same Session.
+ * @returns the new revision number (or 0 for an invalid id).
+ */
+export function notifyDraft(sessionId, text) {
+  const id = validSessionId(sessionId)
+  if (id === null || typeof text !== 'string') return 0
+  const rev = (revisions.get(id) ?? 0) + 1
+  revisions.set(id, rev)
+  pendingInTab.set(id, { text, rev })
+  emitDraft(id, text, rev)
+  return rev
+}
+
+/**
+ * Read the latest draft for `sessionId`, preferring an unflushed in-tab edit
+ * from a sibling tile over a lagging `localStorage` copy.
+ */
+export function readLiveDraft(storage, sessionId) {
+  const id = validSessionId(sessionId)
+  if (id === null) return ''
+  const live = pendingInTab.get(id)
+  if (live !== undefined) return live.text
+  return loadDraft(storage, id)
+}
+
+/**
+ * Persist a draft only if `rev` is still the latest in-tab revision, preventing
+ * an older debounced timer or unmounting tile from overwriting newer text.
+ */
+export function saveDraftIfCurrent(storage, sessionId, text, rev) {
+  const id = validSessionId(sessionId)
+  if (id === null) return false
+  if (rev !== undefined && draftRevision(id) !== rev) return false
+  const ok = saveDraft(storage, id, text)
+  if (pendingInTab.get(id)?.rev === rev) pendingInTab.delete(id)
+  return ok
+}
+
+/**
+ * Clear a Session's persisted and live draft only when its revision still
+ * matches `expectedRev` (the revision captured when a send started).
+ * @returns true when the draft was cleared, false when a newer revision won.
+ */
+export function clearDraftIfRevision(storage, sessionId, expectedRev) {
+  const id = validSessionId(sessionId)
+  if (id === null) return false
+  if (expectedRev !== undefined && draftRevision(id) !== expectedRev) return false
+  const rev = (revisions.get(id) ?? 0) + 1
+  revisions.set(id, rev)
+  pendingInTab.delete(id)
+  clearDraft(storage, id)
+  emitDraft(id, '', rev)
+  return true
+}
+
+/** Reset in-tab sync state for one Session (or all Sessions when omitted). */
+export function resetDraftSync(sessionId) {
+  const id = validSessionId(sessionId)
+  if (id === null) {
+    revisions.clear()
+    pendingInTab.clear()
+    return
+  }
+  revisions.delete(id)
+  pendingInTab.delete(id)
+}
