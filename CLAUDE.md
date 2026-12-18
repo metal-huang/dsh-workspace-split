@@ -40,7 +40,7 @@ DSH 尚未向第三方插件开放「每个格子渲染官方会话体与输入�
 packages/dsh-workspace-split/
 ├── index.js          # Host 半侧，手写
 ├── src/client.js     # 客户端源码，改这个
-├── client.js         # 客户端产物，GENERATED FILE，不入库，`npm run build` 生成
+├── client.js         # 客户端产物，GENERATED FILE，不入库，`pnpm run build` 生成
 ├── build.mjs         # esbuild 打包脚本
 └── cordis.patch.yml  # 插件行与 Config
 ```
@@ -49,9 +49,8 @@ packages/dsh-workspace-split/
 因为浏览器侧只能 `require` 平台模块表里那 11 个包。改完源码跑：
 
 ```bash
-cd packages/dsh-workspace-split
-npm install     # 首次；包的 prepare 会顺带构建一次
-npm run build
+pnpm install     # 首次；同时安装 workspace 与包依赖，包的 prepare 会顺带构建一次
+pnpm run build
 ```
 
 产物不入库（`.gitignore` 挡住）：npm 包里的那份由 `prepare` 在打包前重建，
@@ -63,11 +62,11 @@ npm run build
 在 `packages/` 里怎么重构、怎么重建都不会影响桌面版，只有显式发布才更新：
 
 ```bash
-npm run release   # 构建 + 复制到 .release/，桌面版刷新窗口即生效
+pnpm run release   # 构建 + 复制到 .release/，桌面版刷新窗口即生效
 ```
 
 - 日常验证走 web profile，它链接 `packages/dsh-workspace-split`；包的 `exports`
-  指向构建产物 `client.js`，所以**改完 `src/client.js` 必须 `npm run build`** 才看得到变化
+  指向构建产物 `client.js`，所以**改完 `src/client.js` 必须 `pnpm run build`** 才看得到变化
 - 发布是「先暂存再换名」：复制到 `.release/.staging`，整包校验通过后才切换，
   失败或中断都不会留下残缺快照，上一版留在 `.release/.previous` 可回滚
 - `.release/` 不入库；发布脚本按 `package.json` 的 `files` 取文件，并要求该包

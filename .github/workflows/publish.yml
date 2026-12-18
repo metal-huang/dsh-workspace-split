@@ -37,6 +37,8 @@ jobs:
           # tag alignment and recovery also need the existing tags.
           fetch-depth: 0
 
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -145,16 +147,9 @@ jobs:
         if: steps.version.outputs.release == 'true'
         run: npm install -g npm@latest
 
-      # The lockfile is generated on Windows and lacks Linux-only optional
-      # binaries (jscpd's native module), so resolve instead of a strict ci.
-      - name: Install repository tooling
+      - name: Install dependencies
         if: steps.version.outputs.release == 'true'
-        run: npm install --no-audit --no-fund
-
-      - name: Install plugin build dependencies
-        if: steps.version.outputs.release == 'true'
-        run: npm install --no-audit --no-fund
-        working-directory: packages/dsh-workspace-split
+        run: pnpm install --frozen-lockfile
 
       # The client artifact is generated, not tracked. Build it here so a
       # checkout that cannot build fails before the publish step; the package's
@@ -162,14 +157,14 @@ jobs:
       # commit rather than anyone's working tree.
       - name: Build the client artifact
         if: steps.version.outputs.release == 'true'
-        run: npm run build
+        run: pnpm run build
         working-directory: packages/dsh-workspace-split
 
       # Contract tests: loader envelope, only platform modules required, and two
       # consecutive builds agreeing byte for byte.
       - name: Verify
         if: steps.version.outputs.release == 'true'
-        run: npm run check
+        run: pnpm run check
 
       # Create the tag only after the release commit passes its gate. Tags made
       # with GITHUB_TOKEN do not start another workflow, so this job publishes

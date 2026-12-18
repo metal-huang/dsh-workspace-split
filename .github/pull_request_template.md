@@ -23,8 +23,8 @@ Fixes #
 
 ## How did you verify it?
 
-- [ ] `npm run check`
-- [ ] `npm run test:e2e` (UI changes; needs Chrome — note if it skipped)
+- [ ] `pnpm run check`
+- [ ] `pnpm run test:e2e` (UI changes; needs Chrome — note if it skipped)
 - [ ] Loaded the plugin in a real DSH web profile and exercised the changed behaviour
 - [ ] Manual steps:
 

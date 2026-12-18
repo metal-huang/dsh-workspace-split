@@ -67,7 +67,7 @@ if (unformatted.length > 0) {
   fail('staged files must be Prettier-clean', [
     ...unformatted,
     '',
-    'run `npx prettier --write <file>`',
+    'run `pnpm exec prettier --write <file>`',
   ])
 }
 console.log(`  ok (${lintable.length} staged source file(s))`)

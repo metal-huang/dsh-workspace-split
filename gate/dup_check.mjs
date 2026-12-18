@@ -63,7 +63,7 @@ console.log(
 )
 
 if (baseline === undefined) {
-  console.log('\nno baseline yet — run `npm run ratchet:tighten` to create it')
+  console.log('\nno baseline yet — run `pnpm run ratchet:tighten` to create it')
   process.exit(0)
 }
 

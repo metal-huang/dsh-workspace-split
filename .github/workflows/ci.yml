@@ -27,19 +27,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+          cache: pnpm
 
-      # The Windows-generated lockfile currently omits a Linux-only optional
-      # binary. Keep this aligned with publish.yml until that lockfile is fixed.
-      - name: Install repository tooling
-        run: npm install --no-audit --no-fund
-
-      - name: Install plugin build dependencies
-        run: npm install --no-audit --no-fund
-        working-directory: packages/dsh-workspace-split
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Check PR diff hygiene
         if: github.event_name == 'pull_request'
@@ -56,4 +54,4 @@ jobs:
         run: node gate/pr_title.mjs
 
       - name: Verify source, tests, and build
-        run: npm run check:full
+        run: pnpm run check:full

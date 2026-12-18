@@ -75,7 +75,7 @@ for (const file of dirty) console.log(`    ${file}`)
 
 if (dirty.length > 0) {
   console.error('\nformat gate failed: files outside the baseline must be Prettier-clean')
-  console.error('run `npm run format`, or `npx prettier --write <file>`')
+  console.error('run `pnpm run format`, or `pnpm exec prettier --write <file>`')
   process.exit(1)
 }
 console.log('  ok')
