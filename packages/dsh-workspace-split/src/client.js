@@ -113,6 +113,7 @@ import {
   clearDraftIfRevision,
   draftRevision,
   notifyDraft,
+  pruneDraftSync,
   readLiveDraft,
   resetDraftSync,
   saveDraftIfCurrent,
@@ -2474,6 +2475,7 @@ function Composer(props) {
   const aliveRef = useRef(true)
   useLayoutEffect(() => {
     aliveRef.current = true
+    onSendingChange?.(false)
     return () => {
       aliveRef.current = false
       onSendingChange?.(false)
@@ -2481,7 +2483,8 @@ function Composer(props) {
   }, [onSendingChange])
   const updateSending = useCallback(
     (next) => {
-      if (aliveRef.current) setSending(next)
+      if (!aliveRef.current) return
+      setSending(next)
       onSendingChange?.(next)
     },
     [onSendingChange],
@@ -5808,6 +5811,7 @@ function SplitMain(props) {
     cells.forEach((cell, index) => {
       if (cell?.id && (!known.has(cell.id) || archived.has(cell.id))) forgetDraft(index)
     })
+    pruneDraftSync(archived, known)
     setCells((prev) => reconcileCells(prev, known, archived))
   }, [list, archived, cells, forgetDraft])
 
@@ -6819,6 +6823,7 @@ if (
     image: UserImageThumb,
     drafts: DraftImageStrip,
     mirror: DraftMirrorBar,
+    composer: Composer,
     cellView: CellView,
     splitCell: SplitCell,
     picker: SessionPicker,

@@ -1054,6 +1054,143 @@ describe('split composer parity (headless DSH)', { skip }, () => {
     assert.equal(result.persistedAfterUnmount, 'newer draft from sibling')
   })
 
+  it('keeps new Composer sending lock when an unmounted Composer settles, and survives storage write failure', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        // Part 1: old Composer unmounts during delayed send, new Composer starts sending,
+        // old Composer settles -> old finally must NOT unlock new Composer's sending state.
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        document.body.append(root1, root2)
+        let sendingState = false
+        const onSendingChange = (next) => { sendingState = next }
+        let resolveOld = null
+        let resolveNew = null
+        const makeSession = (save) => ({
+          sessionId: 's-lock',
+          prompt: () => new Promise((resolve) => save(resolve)),
+        })
+        const common = {
+          text: 'hello',
+          onText: () => {},
+          onSendingChange,
+          running: false,
+          active: true,
+          stoppable: false,
+          stopSequenceMs: 500,
+          fileUpload: null,
+          occupancy: null,
+          controls: null,
+          metaError: '',
+          remote: undefined,
+          readBusyEnter: () => false,
+          readRunning: () => false,
+        }
+
+        // Part 2: storage.setItem throws during flush, remounted CellView still reads latest in-memory draft.
+        const sid = 's-storage-fail'
+        const key = 'dsws.draft.' + sid
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem(key)
+        const cellRoot = document.createElement('div')
+        cellRoot.style.height = '300px'
+        document.body.append(cellRoot)
+        const origSetItem = Storage.prototype.setItem
+        try {
+          window.__dswsTest.render('composer', root1, { ...common, session: makeSession((r) => { resolveOld = r }) })
+          await new Promise((done) => setTimeout(done, 60))
+          root1.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 40))
+          const lockedByOld = sendingState
+
+          // Unmount old Composer, mount new Composer and start a new send.
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.render('composer', root2, { ...common, session: makeSession((r) => { resolveNew = r }) })
+          await new Promise((done) => setTimeout(done, 60))
+          root2.querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 40))
+          const lockedByNew = sendingState
+
+          // Old Composer's delayed send finally resolves -> must NOT flip sendingState to false!
+          resolveOld?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 60))
+          const stillLockedAfterOldSettle = sendingState
+          resolveNew?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 60))
+          const unlockedAfterNewSettle = sendingState
+
+          // Now verify storage write failure keeps in-memory draft across remount.
+          const catalogSnap = { phase: 'ready', ids: [sid], byId: { [sid]: { id: sid, title: 'S', running: false } } }
+          const sessionSnap = { running: false }
+          const eventSnap = { entries: [] }
+          const binding = {
+            session: { sessionId: sid, subscribe: () => () => {}, getSnapshot: () => sessionSnap, prompt: async () => ({ ok: true }) },
+            eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+          }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+          }
+          const cellProps = {
+            sessions,
+            sessionId: sid,
+            fileUpload: null,
+            remote: undefined,
+            readBusyEnter: () => false,
+            active: true,
+            stopSequenceMs: 500,
+            getConversation: () => undefined,
+          }
+          window.__dswsTest.render('cellView', cellRoot, cellProps)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(cellRoot.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          Storage.prototype.setItem = function (k, v) {
+            if (k === key) throw new Error('quota exceeded')
+            return origSetItem.call(this, k, v)
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const area = cellRoot.querySelector('textarea')
+          setValue.call(area, 'survives quota failure')
+          area.dispatchEvent(new Event('input', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 40))
+          // Unmount triggers flushDraft() which hits throwing setItem, then remount.
+          window.__dswsTest.unmount(cellRoot)
+          window.__dswsTest.render('cellView', cellRoot, cellProps)
+          for (let i = 0; i < 20; i += 1) {
+            if (Boolean(cellRoot.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const remountedText = cellRoot.querySelector('textarea')?.value ?? ''
+          return {
+            lockedByOld,
+            lockedByNew,
+            stillLockedAfterOldSettle,
+            unlockedAfterNewSettle,
+            remountedText,
+          }
+        } finally {
+          Storage.prototype.setItem = origSetItem
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          window.__dswsTest.unmount(cellRoot)
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem(key)
+          root1.remove()
+          root2.remove()
+          cellRoot.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.lockedByOld, true)
+    assert.equal(result.lockedByNew, true)
+    assert.equal(result.stillLockedAfterOldSettle, true)
+    assert.equal(result.unlockedAfterNewSettle, false)
+    assert.equal(result.remountedText, 'survives quota failure')
+  })
+
   it('scales the header by tile width but not by a manual zoom override', async () => {
     const result = await evaluate(
       page,

@@ -128,6 +128,8 @@ const WIRING = [
   'clearDraftIfRevision(draftStorage, sessionId, expectedRev)',
   'saveDraftIfCurrent(draftStorage, pending.sessionId, pending.text, pending.rev)',
   'const unsubscribe = subscribeDraft(sessionId, ({ text }) => {',
+  'if (!aliveRef.current) return setSending(next) onSendingChange?.(next)',
+  'pruneDraftSync(archived, known)',
 ]
 
 describe('split-cell wiring', () => {

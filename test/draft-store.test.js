@@ -18,6 +18,7 @@ import {
   draftRevision,
   loadDraft,
   notifyDraft,
+  pruneDraftSync,
   readLiveDraft,
   resetDraftSync,
   saveDraft,
@@ -187,6 +188,32 @@ describe('in-tab draft revision sync', () => {
     assert.equal(updates.at(-1)?.text, '')
 
     unsub()
+    resetDraftSync()
+  })
+
+  it('keeps the in-memory live draft when storage persistence fails', () => {
+    resetDraftSync()
+    const rev = notifyDraft('s-fail', 'new')
+    assert.equal(saveDraftIfCurrent(throwingStorage, 's-fail', 'new', rev), false)
+    assert.equal(readLiveDraft(throwingStorage, 's-fail'), 'new')
+    assert.equal(clearDraftIfRevision(throwingStorage, 's-fail', rev), true)
+    assert.equal(readLiveDraft(throwingStorage, 's-fail'), '')
+    resetDraftSync()
+  })
+
+  it('prunes archived/removed revisions without reusing earlier revision numbers', () => {
+    resetDraftSync()
+    const storage = memoryStorage()
+    const oldRev = notifyDraft('s-prune', 'old')
+    pruneDraftSync(new Set(['s-prune']), new Set(['s-prune', 's-keep']))
+    assert.equal(draftRevision('s-prune'), 0)
+    assert.equal(readLiveDraft(storage, 's-prune'), '')
+
+    // Recreating the same Session gets a strictly higher revision so oldRev never collides.
+    const freshRev = notifyDraft('s-prune', 'fresh')
+    assert.ok(freshRev > oldRev)
+    assert.equal(clearDraftIfRevision(storage, 's-prune', oldRev), false)
+    assert.equal(readLiveDraft(storage, 's-prune'), 'fresh')
     resetDraftSync()
   })
 })

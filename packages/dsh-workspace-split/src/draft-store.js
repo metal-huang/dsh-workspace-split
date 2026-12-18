@@ -100,13 +100,17 @@ export function browserStorage() {
 }
 
 // In-tab revision and pub/sub registry keyed by Session id.
-// Multiple tiles bound to the same Session share one monotonic revision so:
-// 1) live keystrokes stay synchronized across sibling tiles,
-// 2) a stale unmount/debounce flush cannot overwrite a newer revision, and
-// 3) a delayed send callback clears only the exact revision it submitted.
+// A module-level monotonic sequence guarantees revisions never collide even
+// after pruned Session entries are recreated.
+let revSeq = 0
 const revisions = new Map()
 const pendingInTab = new Map()
 const subscribers = new Map()
+
+function nextRev() {
+  revSeq += 1
+  return revSeq
+}
 
 function validSessionId(sessionId) {
   return typeof sessionId === 'string' && sessionId !== '' ? sessionId : null
@@ -153,7 +157,7 @@ function emitDraft(id, text, rev) {
 export function notifyDraft(sessionId, text) {
   const id = validSessionId(sessionId)
   if (id === null || typeof text !== 'string') return 0
-  const rev = (revisions.get(id) ?? 0) + 1
+  const rev = nextRev()
   revisions.set(id, rev)
   pendingInTab.set(id, { text, rev })
   emitDraft(id, text, rev)
@@ -175,13 +179,15 @@ export function readLiveDraft(storage, sessionId) {
 /**
  * Persist a draft only if `rev` is still the latest in-tab revision, preventing
  * an older debounced timer or unmounting tile from overwriting newer text.
+ * Keeps `pendingInTab` when persistence fails so a remount still reads the
+ * latest in-memory draft instead of falling back to stale storage.
  */
 export function saveDraftIfCurrent(storage, sessionId, text, rev) {
   const id = validSessionId(sessionId)
   if (id === null) return false
   if (rev !== undefined && draftRevision(id) !== rev) return false
   const ok = saveDraft(storage, id, text)
-  if (pendingInTab.get(id)?.rev === rev) pendingInTab.delete(id)
+  if (ok && pendingInTab.get(id)?.rev === rev) pendingInTab.delete(id)
   return ok
 }
 
@@ -194,12 +200,32 @@ export function clearDraftIfRevision(storage, sessionId, expectedRev) {
   const id = validSessionId(sessionId)
   if (id === null) return false
   if (expectedRev !== undefined && draftRevision(id) !== expectedRev) return false
-  const rev = (revisions.get(id) ?? 0) + 1
+  const rev = nextRev()
   revisions.set(id, rev)
   pendingInTab.delete(id)
   clearDraft(storage, id)
   emitDraft(id, '', rev)
   return true
+}
+
+function shouldPruneDraftId(id, archived, known) {
+  if (typeof archived?.has === 'function' && archived.has(id)) return true
+  if (typeof known?.has === 'function' && !known.has(id)) return true
+  return false
+}
+
+/**
+ * Reclaim in-tab revision and pending-draft entries for archived or removed
+ * Sessions. Because `revSeq` stays globally monotonic, pruning never causes a
+ * future revision collision.
+ */
+export function pruneDraftSync(archived, known) {
+  const keys = new Set([...revisions.keys(), ...pendingInTab.keys()])
+  for (const id of keys) {
+    if (!shouldPruneDraftId(id, archived, known)) continue
+    revisions.delete(id)
+    pendingInTab.delete(id)
+  }
 }
 
 /** Reset in-tab sync state for one Session (or all Sessions when omitted). */
