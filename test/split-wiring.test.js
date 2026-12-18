@@ -106,11 +106,10 @@ const WIRING = [
   // Picking a grid from the sidebar picker opens the split view when it is
   // closed; dropping the toggle leaves the choice applying to a hidden panel.
   'if (window.__dswsInSplit !== true) {',
-  // Main-draft mirror + per-Session draft persistence: the optional
-  // `conversation` service is threaded as a prop (never injected), the cell
+  // Main-draft mirror + per-Session text draft persistence (single source of
+  // truth in `draft-store.js`): `conversation` is threaded as a prop, the cell
   // subscribes to the main draft, and push (cell -> main) goes through
-  // requestDraftInitialization (never setDraft). Deleting any one line silently
-  // disables the feature while the pure-module tests stay green.
+  // requestDraftInitialization (never setDraft).
   'const getConversation = props.__getConversation',
   '__getConversation: getConversation',
   'getConversation: props.getConversation',
@@ -121,8 +120,8 @@ const WIRING = [
   // Push failure notice clears whenever mainDraft changes or push <-> pull switches.
   'setMirrorNotice((current) => nextMirrorNotice(current, prev, next))',
   // CellView/CellTitle keying + Composer unmount invalidation + sending lock on
-  // DraftMirrorBar + revision-guarded draft clear/sync across tiles.
-  'h(CellView, { key: sid, sessions, sessionId: sid,',
+  // DraftMirrorBar + revision-guarded text clear/sync across tiles.
+  'return h(CellView, { key: sid, sessions, sessionId: sid,',
   'latestSessionRef.current = null',
   'disabled: sending,',
   'clearDraftIfRevision(draftStorage, sessionId, expectedRev)',
@@ -132,6 +131,30 @@ const WIRING = [
   'const unsubscribe = subscribeDraft(sessionId, ({ text }) => {',
   'if (!aliveRef.current) return setSending(next) onSendingChange?.(next)',
   'pruneDraftSync(archived, known)',
+  // Non-text in-memory draft cache (images, ready/pending uploads, expand) kept
+  // across review eviction/restoration without duplicating plain-text storage.
+  'if (awaitingResumeRef.current && files === initialFilesRef.current) return',
+  'sessionDraftCache.detachPending(sessionId, ownerIdRef.current)',
+  'sessionDraftCache.addReadyFile(sessionId, readyEntry, ownerIdRef.current)',
+  'sessionDraftCache.removeReadyFile(sessionId, id)',
+  "const uploading = files.some((file) => file.status === 'uploading') || sharedPendingCount > 0",
+  'expandedRef.current = value setExpanded(value) sessionDraftCache.patch(draftId, { expanded: value })',
+  'const mediaSendRev = draftId ? sessionDraftCache.captureRevision(draftId) : 0',
+  'onAccepted: () => { textCleared = clearSentDraft ? clearSentDraft(sendRev) : true mediaCleared = draftId ? sessionDraftCache.clearIfRevision(draftId, mediaSendRev) : true },',
+  'const created = imageFiles.map((file) => draftImageOf(file))',
+  'sessionDraftCache.prune(archived, known)',
+  // P1 #1: review mode locks geometry updates, refitGeometry/Settings maxCells,
+  // sidebar grid picker, gutters, and display layout persistence.
+  'if (!canMutateLayout(mode)) return saveLayout({',
+  'open: !locked && pickOpen,',
+  'if (locked && drag.current !== null) stop(false)',
+  'if (ratios.length < 2) return null if (locked) return null',
+  // P1 #2: entering review mode invalidates in-flight createChat generations.
+  "if (getMode() === 'review') invalidateDrafts()",
+  'if (!canCommitChatCreation(generation, draftGeneration.current[index], getMode())) {',
+  // P1 #3: review mode filters archived Sessions from pending and review state.
+  'if (pendingOf(statusMap, id) && !isArchivedSession(archived, id)) ids.push(id)',
+  'return pruneReviewArchived(prev, filter, now)',
 ]
 
 describe('split-cell wiring', () => {
@@ -190,6 +213,14 @@ describe('split-cell wiring', () => {
     const fragment =
       'onDraggingChange: (active) => setDragging((count) => Math.max(0, count + (active ? 1 : -1)))'
     assert.equal(occurrences(source, fragment), 2)
+  })
+
+  it('locks both horizontal and vertical gutters in review mode', () => {
+    assert.equal(occurrences(source, "locked: mode === 'review', onChange: update"), 2)
+  })
+
+  it('guards both updateGeometry and refitGeometry against review-mode layout mutation', () => {
+    assert.equal(occurrences(source, 'if (!canMutateLayout(getMode())) return'), 2)
   })
 
   it('goes red when the wiring is reverted', () => {

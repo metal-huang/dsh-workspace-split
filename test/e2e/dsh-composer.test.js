@@ -1686,6 +1686,1937 @@ describe('split composer parity (headless DSH)', { skip }, () => {
       `a tile must render after creating a Session; errors: ${JSON.stringify(result.errors)}`,
     )
   })
+
+  it('renders the display and review mode buttons', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const root = document.createElement('div')
+        document.body.append(root)
+        window.__dswsTest.render('mode', root, {})
+        await new Promise((done) => setTimeout(done, 120))
+        const buttons = [...root.querySelectorAll('.dsws-mode-btn')]
+        return {
+          labels: buttons.map((button) => button.innerText),
+          active: buttons.map((button) => button.getAttribute('data-active')),
+        }
+      })()`,
+    )
+    assert.deepEqual(result.labels, ['展示', '批阅'])
+    assert.deepEqual(result.active, ['true', 'false'])
+  })
+
+  it('renders the review-mode lock banner', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const root = document.createElement('div')
+        root.style.position = 'relative'
+        document.body.append(root)
+        window.__dswsTest.render('reviewBanner', root, {})
+        await new Promise((done) => setTimeout(done, 120))
+        const banner = root.querySelector('[data-dsws-review-banner]')
+        return {
+          role: banner === null ? '' : banner.getAttribute('role'),
+          live: banner === null ? '' : banner.getAttribute('aria-live'),
+          text: banner === null ? '' : banner.innerText,
+        }
+      })()`,
+    )
+    assert.equal(result.role, 'status')
+    assert.equal(result.live, 'polite')
+    assert.ok(result.text.includes('批阅模式'), `banner text was: ${result.text}`)
+  })
+
+  it('preserves A unsent draft and attachments across [A, B] -> [X, Y] -> [B, A] without leaking onto B', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const wasInSplit = window.__dswsInSplit === true
+        if (wasInSplit) {
+          window.__dswsToggle?.()
+          await new Promise((done) => setTimeout(done, 120))
+        }
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        window.__dswsTest.clearDraftCache()
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem('dsws.draft.A')
+        localStorage.removeItem('dsws.draft.B')
+        const root = document.createElement('div')
+        root.style.width = '800px'
+        root.style.height = '400px'
+        document.body.append(root)
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(1, 2)
+          localStorage.setItem(
+            'dsws-layout',
+            JSON.stringify({
+              rows: 1,
+              cols: 2,
+              cells: [{ t: 'session', id: 'A' }, { t: 'session', id: 'B' }],
+              activeCell: 0,
+              mode: 'review',
+              inSplit: true,
+            }),
+          )
+          window.__dswsTest.setMode('review')
+          const catalogSnap = {
+            phase: 'ready',
+            ids: ['A', 'B', 'X', 'Y'],
+            byId: {
+              A: { id: 'A', title: 'Session A', running: false },
+              B: { id: 'B', title: 'Session B', running: false },
+              X: { id: 'X', title: 'Session X', running: false },
+              Y: { id: 'Y', title: 'Session Y', running: false },
+            },
+          }
+          let wsSnap = { phase: 'ready', items: [], archivedSessionIds: [] }
+          const wsListeners = new Set()
+          const setArchived = (ids) => {
+            wsSnap = { phase: 'ready', items: [], archivedSessionIds: ids }
+            for (const cb of wsListeners) cb()
+          }
+          const sessionSnaps = new Map()
+          const eventSnap = { entries: [] }
+          const sentPrompts = []
+          const makeBinding = (id) => {
+            if (!sessionSnaps.has(id)) sessionSnaps.set(id, { running: false })
+            const snap = sessionSnaps.get(id)
+            return {
+              session: {
+                sessionId: id,
+                subscribe: () => () => {},
+                getSnapshot: () => snap,
+                prompt: async (parts) => {
+                  sentPrompts.push({ id, parts })
+                  return { ok: true }
+                },
+              },
+              eventSource: {
+                subscribe: () => () => {},
+                getSnapshot: () => eventSnap,
+              },
+            }
+          }
+          const retainInfoSnap = { retainedBy: {} }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: (id) => ({ ready: Promise.resolve(makeBinding(id)), release: () => {} }),
+            retainInfo: () => ({ subscribe: () => () => {}, getSnapshot: () => retainInfoSnap }),
+            create: async () => 'unused',
+          }
+          const workspaces = {
+            list: {
+              subscribe: (cb) => { wsListeners.add(cb); return () => wsListeners.delete(cb) },
+              getSnapshot: () => wsSnap,
+            },
+          }
+          const fileUpload = {
+            upload: async (_sid, file) => ({
+              ok: true,
+              value: { receiptId: 'rcpt-' + file.name, file: { bytes: file.size } },
+            }),
+          }
+          let statusSnap = new Map()
+          const statusListeners = new Set()
+          const setPending = (ids) => {
+            const next = new Map()
+            for (const id of ids) {
+              next.set(id, {
+                pendingInteraction: {
+                  kind: 'approval',
+                  key: 'app-' + id,
+                  sessionId: id,
+                  toolName: 'bash',
+                  answerable: true,
+                  answer: async () => {},
+                },
+              })
+            }
+            statusSnap = next
+            for (const cb of statusListeners) cb()
+          }
+          const statusStore = {
+            subscribe: (cb) => { statusListeners.add(cb); return () => statusListeners.delete(cb) },
+            getSnapshot: () => statusSnap,
+          }
+          window.__dswsTest.render('splitMain', root, {
+            statusStore,
+            __sessions: sessions,
+            __workspaces: workspaces,
+            __fileUpload: fileUpload,
+            __uiSession: null,
+            __uiWorkspace: { openSession: () => {} },
+            __keepSplit: () => {},
+            __remote: undefined,
+            __readBusyEnter: () => false,
+            __stopSequenceMs: 500,
+          })
+          const cells = () => [...root.querySelectorAll('.dsws-cell')]
+          for (let attempt = 0; attempt < 25; attempt += 1) {
+            if (Boolean(cells()[0]?.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 50))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const setInput = (cell, text) => {
+            const area = cell.querySelector('textarea')
+            setValue.call(area, text)
+            area.dispatchEvent(new Event('input', { bubbles: true }))
+          }
+          setInput(cells()[0], 'draft meant only for A')
+          // Stage an image and a generic file, and toggle expand on A.
+          const pngBytes = Uint8Array.from(
+            atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII='),
+            (c) => c.charCodeAt(0),
+          )
+          const fileInputs = cells()[0].querySelectorAll('input[type="file"]')
+          const imgTransfer = new DataTransfer()
+          imgTransfer.items.add(new File([pngBytes], 'a-shot.png', { type: 'image/png' }))
+          fileInputs[0].files = imgTransfer.files
+          fileInputs[0].dispatchEvent(new Event('change', { bubbles: true }))
+          const docTransfer = new DataTransfer()
+          docTransfer.items.add(new File(['hello'], 'spec.txt', { type: 'text/plain' }))
+          fileInputs[1].files = docTransfer.files
+          fileInputs[1].dispatchEvent(new Event('change', { bubbles: true }))
+          const expandBtn0 = cells()[0].querySelector('button[aria-expanded="false"][aria-label*="展开"]')
+          expandBtn0?.click()
+          await new Promise((done) => setTimeout(done, 120))
+          const typedOnA = cells()[0].querySelector('textarea')?.value ?? ''
+
+          // [A, B] -> [X, Y] -> Y finishes -> [X, A] -> X finishes -> [B, A].
+          setPending(['X', 'Y'])
+          await new Promise((done) => setTimeout(done, 120))
+          setPending(['X'])
+          await new Promise((done) => setTimeout(done, 120))
+          setPending([])
+          for (let attempt = 0; attempt < 25; attempt += 1) {
+            if (Boolean(cells()[0]?.querySelector('textarea')) && Boolean(cells()[1]?.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 50))
+          }
+
+          const headers = cells().map((cell) => cell.querySelector('[data-dsws-header]')?.innerText ?? '')
+          const slot0B = {
+            text: cells()[0].querySelector('textarea')?.value ?? 'MISSING',
+            images: cells()[0].querySelectorAll('[data-dsws-draft-thumb]').length,
+            files: cells()[0].querySelector('[data-dsws-files]')?.innerText ?? '',
+            expanded: cells()[0].querySelector('button[aria-label*="展开"], button[aria-label*="收起"]')?.getAttribute('aria-expanded') ?? '',
+          }
+          const slot1A = {
+            text: cells()[1].querySelector('textarea')?.value ?? 'MISSING',
+            imageAlts: [...cells()[1].querySelectorAll('[data-dsws-draft-thumb]')].map((img) => img.alt),
+            files: cells()[1].querySelector('[data-dsws-files]')?.innerText ?? '',
+            expanded: cells()[1].querySelector('button[aria-label*="展开"], button[aria-label*="收起"]')?.getAttribute('aria-expanded') ?? '',
+          }
+
+          // Sending A's restored draft submits all parts and clears A from cache.
+          cells()[1].querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 150))
+          const afterSendA = {
+            sentCount: sentPrompts.length,
+            sentSession: sentPrompts[0]?.id ?? '',
+            sentPartTypes: (sentPrompts[0]?.parts ?? []).map((p) => p.type),
+            textAfterSend: cells()[1].querySelector('textarea')?.value ?? 'MISSING',
+            cacheSizeAfterSend: window.__dswsTest.draftCacheSize(),
+          }
+
+          // Staging non-text draft state and text on B then archiving B prunes both cleanly.
+          setInput(cells()[0], 'ephemeral draft on B')
+          cells()[0].querySelector('button[aria-label*="展开"], button[aria-label*="收起"]')?.click()
+          await new Promise((done) => setTimeout(done, 60))
+          const cacheBeforeArchive = window.__dswsTest.draftCacheSize()
+          setArchived(['B'])
+          await new Promise((done) => setTimeout(done, 120))
+          const cacheAfterArchive = window.__dswsTest.draftCacheSize()
+
+          return {
+            typedOnA,
+            headers,
+            slot0B,
+            slot1A,
+            afterSendA,
+            cacheBeforeArchive,
+            cacheAfterArchive,
+          }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.clearDraftCache()
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem('dsws.draft.A')
+          localStorage.removeItem('dsws.draft.B')
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.typedOnA, 'draft meant only for A')
+    assert.ok(result.headers[0].includes('Session B'), `slot 0 header was: ${result.headers[0]}`)
+    assert.ok(result.headers[1].includes('Session A'), `slot 1 header was: ${result.headers[1]}`)
+    assert.deepEqual(
+      result.slot0B,
+      { text: '', images: 0, files: '', expanded: 'false' },
+      'A unsent draft and attachments must never leak onto B in slot 0',
+    )
+    assert.equal(
+      result.slot1A.text,
+      'draft meant only for A',
+      'restored A must keep its unsent text',
+    )
+    assert.deepEqual(
+      result.slot1A.imageAlts,
+      ['a-shot.png'],
+      'restored A must keep its staged image',
+    )
+    assert.ok(result.slot1A.files.includes('spec.txt'), 'restored A must keep its staged file')
+    assert.equal(result.slot1A.expanded, 'true', 'restored A must keep composer expanded state')
+    assert.equal(result.afterSendA.sentCount, 1)
+    assert.equal(result.afterSendA.sentSession, 'A')
+    assert.equal(result.afterSendA.textAfterSend, '')
+    assert.equal(result.afterSendA.cacheSizeAfterSend, 0)
+    assert.equal(result.cacheBeforeArchive, 1)
+    assert.equal(result.cacheAfterArchive, 0)
+  })
+
+  it('blocks grid picker, updateGeometry, and gutter resizing while in review mode', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        const sidebarRoot = document.createElement('div')
+        const gutterRoot = document.createElement('div')
+        const grid = document.createElement('div')
+        Object.assign(grid.style, { width: '800px', height: '400px', display: 'grid' })
+        grid.append(gutterRoot)
+        document.body.append(sidebarRoot, grid)
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(1, 2)
+          window.__dswsTest.setMode('review')
+          const savedBefore = localStorage.getItem('dsws-layout')
+
+          window.__dswsTest.render('sidebarControl', sidebarRoot, { maxCells: 9, confirmCells: 6 })
+          await new Promise((done) => setTimeout(done, 80))
+          const iconBtn = sidebarRoot.querySelector('.dsws-icon-btn')
+          iconBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))
+          await new Promise((done) => setTimeout(done, 80))
+          const pickerDialogCount = sidebarRoot.querySelectorAll('[role="dialog"]').length
+          window.__dswsTest.setGeometry(3, 3)
+          const geoAfterLockedWrite = window.__dswsTest.getGeometry()
+          const savedAfterLockedWrite = localStorage.getItem('dsws-layout')
+
+          // Unlocked drag interrupted by entering review mode must abort without committing.
+          const changes = []
+          const gutterProps = {
+            axis: 'x',
+            ratios: [1, 1],
+            mins: [0, 0],
+            gridRef: { current: grid },
+            label: 'Columns',
+            onChange: (next) => changes.push(next),
+          }
+          window.__dswsTest.render('gutters', gutterRoot, { ...gutterProps, locked: false })
+          await new Promise((done) => setTimeout(done, 80))
+          const sep = gutterRoot.querySelector('[role="separator"]')
+          sep.dispatchEvent(new PointerEvent('pointerdown', {
+            bubbles: true, cancelable: true, button: 0, detail: 1, pointerId: 1, clientX: 100, clientY: 100,
+          }))
+          sep.dispatchEvent(new PointerEvent('pointermove', {
+            bubbles: true, cancelable: true, pointerId: 1, clientX: 180, clientY: 100,
+          }))
+          window.__dswsTest.render('gutters', gutterRoot, { ...gutterProps, locked: true })
+          await new Promise((done) => setTimeout(done, 80))
+          window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1 }))
+          await new Promise((done) => setTimeout(done, 40))
+
+          return {
+            pickerDialogCount,
+            geoAfterLockedWrite,
+            layoutUnchanged: savedAfterLockedWrite === savedBefore,
+            lockedSeparators: gutterRoot.querySelectorAll('[role="separator"]').length,
+            gutterChanges: changes.length,
+            templateRestored: grid.style.gridTemplateColumns,
+          }
+        } finally {
+          window.__dswsTest.unmount(sidebarRoot)
+          window.__dswsTest.unmount(gutterRoot)
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          sidebarRoot.remove()
+          grid.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.pickerDialogCount, 0)
+    assert.deepEqual(result.geoAfterLockedWrite, { rows: 1, cols: 2 })
+    assert.equal(result.layoutUnchanged, true)
+    assert.equal(result.lockedSeparators, 0)
+    assert.equal(result.gutterChanges, 0)
+    assert.equal(result.templateRestored, 'minmax(0px, 1fr) minmax(0px, 1fr)')
+  })
+
+  it('drops an in-flight createChat result when review mode is entered before it settles', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        const root = document.createElement('div')
+        root.style.width = '800px'
+        root.style.height = '400px'
+        document.body.append(root)
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(1, 2)
+          localStorage.setItem(
+            'dsws-layout',
+            JSON.stringify({
+              rows: 1,
+              cols: 2,
+              cells: [null, { t: 'session', id: 'B' }],
+              activeCell: 0,
+              mode: 'display',
+              inSplit: true,
+            }),
+          )
+          let resolveCreate = null
+          const catalogSnap = {
+            phase: 'ready',
+            ids: ['B', 'S-LATE'],
+            byId: {
+              B: { id: 'B', title: 'Session B', running: false },
+              'S-LATE': { id: 'S-LATE', title: 'Late Session', running: false },
+            },
+          }
+          const wsSnap = { phase: 'ready', items: [], archivedSessionIds: [] }
+          const sessionSnap = { running: false }
+          const eventSnap = { entries: [] }
+          const retainInfoSnap = { retainedBy: {} }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: () => ({
+              ready: Promise.resolve({
+                session: { subscribe: () => () => {}, getSnapshot: () => sessionSnap },
+                eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+              }),
+              release: () => {},
+            }),
+            retainInfo: () => ({ subscribe: () => () => {}, getSnapshot: () => retainInfoSnap }),
+            create: () => new Promise((resolve) => { resolveCreate = resolve }),
+          }
+          const workspaces = { list: { subscribe: () => () => {}, getSnapshot: () => wsSnap } }
+          window.__dswsTest.render('splitMain', root, {
+            statusStore: null,
+            __sessions: sessions,
+            __workspaces: workspaces,
+            __fileUpload: null,
+            __uiSession: null,
+            __uiWorkspace: { openSession: () => {} },
+            __keepSplit: () => {},
+            __remote: undefined,
+            __readBusyEnter: () => false,
+            __stopSequenceMs: 500,
+          })
+          await new Promise((done) => setTimeout(done, 150))
+          root.querySelector('[data-dsws-new-chat]').click()
+          await new Promise((done) => setTimeout(done, 50))
+          // Switch into review mode while create() is still in flight.
+          window.__dswsTest.setMode('review')
+          await new Promise((done) => setTimeout(done, 50))
+          const separatorsInReview = root.querySelectorAll('[role="separator"]').length
+          resolveCreate('S-LATE')
+          await new Promise((done) => setTimeout(done, 150))
+          const savedInReview = JSON.parse(localStorage.getItem('dsws-layout') ?? '{}')
+          // Return to display mode: tile 0 must still be empty, never S-LATE.
+          window.__dswsTest.setMode('display')
+          await new Promise((done) => setTimeout(done, 120))
+          const slot0Header = root.querySelector('.dsws-cell [data-dsws-header]')?.innerText ?? ''
+          const savedAfterDisplay = JSON.parse(localStorage.getItem('dsws-layout') ?? '{}')
+          return {
+            separatorsInReview,
+            cell0InReview: savedInReview.cells?.[0] ?? null,
+            cell0AfterDisplay: savedAfterDisplay.cells?.[0] ?? null,
+            slot0HasLate: slot0Header.includes('Late Session'),
+          }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.separatorsInReview, 0)
+    assert.equal(result.cell0InReview, null)
+    assert.equal(result.cell0AfterDisplay, null)
+    assert.equal(result.slot0HasLate, false)
+  })
+
+  it('evicts archived Sessions live from the review grid and restore queue', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        const root = document.createElement('div')
+        root.style.width = '800px'
+        root.style.height = '400px'
+        document.body.append(root)
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(1, 2)
+          localStorage.setItem(
+            'dsws-layout',
+            JSON.stringify({
+              rows: 1,
+              cols: 2,
+              cells: [{ t: 'session', id: 'A' }, { t: 'session', id: 'B' }],
+              activeCell: 0,
+              mode: 'review',
+              inSplit: true,
+            }),
+          )
+          window.__dswsTest.setMode('review')
+          const catalogSnap = {
+            phase: 'ready',
+            ids: ['A', 'B', 'X', 'Y'],
+            byId: {
+              A: { id: 'A', title: 'Session A', running: false },
+              B: { id: 'B', title: 'Session B', running: false },
+              X: { id: 'X', title: 'Session X', running: false },
+              Y: { id: 'Y', title: 'Session Y', running: false },
+            },
+          }
+          let wsSnap = { phase: 'ready', items: [], archivedSessionIds: [] }
+          const wsListeners = new Set()
+          const setArchived = (ids) => {
+            wsSnap = { phase: 'ready', items: [], archivedSessionIds: ids }
+            for (const cb of wsListeners) cb()
+          }
+          let statusSnap = new Map()
+          const statusListeners = new Set()
+          const setPending = (ids) => {
+            const next = new Map()
+            for (const id of ids) {
+              next.set(id, {
+                pendingInteraction: {
+                  kind: 'approval',
+                  key: 'app-' + id,
+                  sessionId: id,
+                  toolName: 'bash',
+                  answerable: true,
+                  answer: async () => {},
+                },
+              })
+            }
+            statusSnap = next
+            for (const cb of statusListeners) cb()
+          }
+          setPending(['X', 'Y'])
+          const sessionSnap = { running: false }
+          const eventSnap = { entries: [] }
+          const retainInfoSnap = { retainedBy: {} }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: () => ({
+              ready: Promise.resolve({
+                session: { subscribe: () => () => {}, getSnapshot: () => sessionSnap },
+                eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+              }),
+              release: () => {},
+            }),
+            retainInfo: () => ({ subscribe: () => () => {}, getSnapshot: () => retainInfoSnap }),
+            create: async () => 'unused',
+          }
+          const workspaces = {
+            list: {
+              subscribe: (cb) => { wsListeners.add(cb); return () => wsListeners.delete(cb) },
+              getSnapshot: () => wsSnap,
+            },
+          }
+          const statusStore = {
+            subscribe: (cb) => { statusListeners.add(cb); return () => statusListeners.delete(cb) },
+            getSnapshot: () => statusSnap,
+          }
+          window.__dswsTest.render('splitMain', root, {
+            statusStore,
+            __sessions: sessions,
+            __workspaces: workspaces,
+            __fileUpload: null,
+            __uiSession: null,
+            __uiWorkspace: { openSession: () => {} },
+            __keepSplit: () => {},
+            __remote: undefined,
+            __readBusyEnter: () => false,
+            __stopSequenceMs: 500,
+          })
+          await new Promise((done) => setTimeout(done, 150))
+          const headers = () => [...root.querySelectorAll('.dsws-cell [data-dsws-header]')].map((el) => el.innerText)
+          const initial = headers()
+
+          // Archive A (in restore) and Y (seated pending) while statusStore still holds Y.
+          setArchived(['A', 'Y'])
+          await new Promise((done) => setTimeout(done, 150))
+          const afterArchiveAY = headers()
+
+          // Finish X: A was archived so slot 0 must stay empty, never restore A.
+          setPending([])
+          await new Promise((done) => setTimeout(done, 150))
+          const afterFinishX = headers()
+
+          // Archive B too while still in review mode: B must leave immediately.
+          setArchived(['A', 'Y', 'B'])
+          await new Promise((done) => setTimeout(done, 150))
+          const afterArchiveB = headers()
+
+          return { initial, afterArchiveAY, afterFinishX, afterArchiveB }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.ok(result.initial[0].includes('Session X'))
+    assert.ok(result.initial[1].includes('Session Y'))
+    assert.ok(result.afterArchiveAY[0].includes('Session X'))
+    assert.ok(
+      result.afterArchiveAY[1].includes('Session B'),
+      `expected B to replace archived Y while skipping archived A, got: ${JSON.stringify(result.afterArchiveAY)}`,
+    )
+    assert.equal(result.afterFinishX[0].includes('Session A'), false)
+    assert.ok(result.afterFinishX[1].includes('Session B'))
+    assert.equal(result.afterArchiveB[1].includes('Session B'), false)
+  })
+
+  it('prevents Settings maxCells lowering from shrinking or overwriting the locked review layout', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevLimits = localStorage.getItem('dsws-limits')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        const prevLimitsSnap = window.__dswsTest.getLimits()
+        const root = document.createElement('div')
+        root.style.width = '800px'
+        root.style.height = '400px'
+        document.body.append(root)
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setLimits({ maxCells: 9, confirmOverCells: 6 })
+          window.__dswsTest.setGeometry(2, 2)
+          localStorage.setItem(
+            'dsws-layout',
+            JSON.stringify({
+              rows: 2,
+              cols: 2,
+              cells: [
+                { t: 'session', id: 'A' },
+                { t: 'session', id: 'B' },
+                { t: 'session', id: 'C' },
+                { t: 'session', id: 'D' },
+              ],
+              colRatios: [1.5, 0.5],
+              rowRatios: [1.2, 0.8],
+              activeCell: 0,
+              mode: 'review',
+              inSplit: true,
+            }),
+          )
+          window.__dswsTest.setMode('review')
+          const catalogSnap = {
+            phase: 'ready',
+            ids: ['A', 'B', 'C', 'D'],
+            byId: {
+              A: { id: 'A', title: 'Session A', running: false },
+              B: { id: 'B', title: 'Session B', running: false },
+              C: { id: 'C', title: 'Session C', running: false },
+              D: { id: 'D', title: 'Session D', running: false },
+            },
+          }
+          const wsSnap = { phase: 'ready', items: [], archivedSessionIds: [] }
+          const sessionSnap = { running: false }
+          const eventSnap = { entries: [] }
+          const retainInfoSnap = { retainedBy: {} }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: () => ({
+              ready: Promise.resolve({
+                session: { subscribe: () => () => {}, getSnapshot: () => sessionSnap },
+                eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+              }),
+              release: () => {},
+            }),
+            retainInfo: () => ({ subscribe: () => () => {}, getSnapshot: () => retainInfoSnap }),
+            create: async () => 'unused',
+          }
+          const workspaces = { list: { subscribe: () => () => {}, getSnapshot: () => wsSnap } }
+          window.__dswsTest.render('splitMain', root, {
+            statusStore: null,
+            __sessions: sessions,
+            __workspaces: workspaces,
+            __fileUpload: null,
+            __uiSession: null,
+            __uiWorkspace: { openSession: () => {} },
+            __keepSplit: () => {},
+            __remote: undefined,
+            __readBusyEnter: () => false,
+            __stopSequenceMs: 500,
+          })
+          await new Promise((done) => setTimeout(done, 150))
+          const savedBefore = localStorage.getItem('dsws-layout')
+          const tilesBefore = root.querySelectorAll('.dsws-cell').length
+
+          // Lowering maxCells in Settings during review must not shrink or overwrite the locked grid.
+          window.__dswsTest.setLimits({ maxCells: 1 })
+          await new Promise((done) => setTimeout(done, 120))
+          const geoInReview = window.__dswsTest.getGeometry()
+          const tilesInReview = root.querySelectorAll('.dsws-cell').length
+          const savedInReview = localStorage.getItem('dsws-layout')
+
+          // Restoring maxCells before leaving review preserves the original 2x2 layout intact.
+          window.__dswsTest.setLimits({ maxCells: 9 })
+          window.__dswsTest.setMode('display')
+          await new Promise((done) => setTimeout(done, 100))
+          const geoAfterRestoreExit = window.__dswsTest.getGeometry()
+          const ratiosAfterRestoreExit = JSON.parse(localStorage.getItem('dsws-layout') ?? '{}').colRatios
+
+          // Re-entering review, lowering maxCells to 1, and then exiting review applies the cap on exit.
+          window.__dswsTest.setMode('review')
+          await new Promise((done) => setTimeout(done, 60))
+          window.__dswsTest.setLimits({ maxCells: 1 })
+          await new Promise((done) => setTimeout(done, 60))
+          const geoStillLocked = window.__dswsTest.getGeometry()
+          window.__dswsTest.setMode('display')
+          await new Promise((done) => setTimeout(done, 100))
+          const geoAfterCappedExit = window.__dswsTest.getGeometry()
+
+          return {
+            tilesBefore,
+            geoInReview,
+            tilesInReview,
+            layoutUnchanged: savedInReview === savedBefore,
+            geoAfterRestoreExit,
+            ratiosAfterRestoreExit,
+            geoStillLocked,
+            geoAfterCappedExit,
+          }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setLimits(prevLimitsSnap)
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLimits === null) localStorage.removeItem('dsws-limits')
+          else localStorage.setItem('dsws-limits', prevLimits)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.tilesBefore, 4)
+    assert.deepEqual(result.geoInReview, { rows: 2, cols: 2 })
+    assert.equal(result.tilesInReview, 4)
+    assert.equal(result.layoutUnchanged, true)
+    assert.deepEqual(result.geoAfterRestoreExit, { rows: 2, cols: 2 })
+    assert.deepEqual(result.ratiosAfterRestoreExit, [1.5, 0.5])
+    assert.deepEqual(result.geoStillLocked, { rows: 2, cols: 2 })
+    assert.deepEqual(result.geoAfterCappedExit, { rows: 1, cols: 1 })
+  })
+
+  it('keeps cached pendingFiles intact if a remounted cell unmounts on the first resume frame', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        window.__dswsTest.clearDraftCache()
+        const sid = 's-pending-first-frame'
+        const pendingFile = new File(['queued payload'], 'queued.txt', { type: 'text/plain' })
+        window.__dswsTest.draftCachePatch(sid, { pendingFiles: [pendingFile] })
+        const root = document.createElement('div')
+        root.style.width = '400px'
+        root.style.height = '300px'
+        document.body.append(root)
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, title: 'Pending File Session', running: false } },
+        }
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            sessionId: sid,
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: async () => ({ ok: true }),
+          },
+          eventSource: {
+            subscribe: () => () => {},
+            getSnapshot: () => eventSnap,
+          },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        let sawEmptyDuringMount = false
+        let uploadCalls = 0
+        try {
+          // 1. Mount with pendingFiles and immediately unmount as soon as upload starts
+          // (on the very first resume microtask before any upload resolves).
+          const abortingUpload = {
+            upload: () => {
+              uploadCalls += 1
+              if ((window.__dswsTest.draftCacheGet(sid)?.pendingFiles?.length ?? 0) === 0) {
+                sawEmptyDuringMount = true
+              }
+              window.__dswsTest.unmount(root)
+              return new Promise(() => {})
+            },
+          }
+          window.__dswsTest.render('cellView', root, {
+            sessions,
+            sessionId: sid,
+            fileUpload: abortingUpload,
+            remote: undefined,
+            readBusyEnter: () => false,
+            active: true,
+            stopSequenceMs: 500,
+          })
+          await new Promise((done) => setTimeout(done, 150))
+          const afterImmediateUnmount = {
+            uploadCalls,
+            sawEmptyDuringMount,
+            pendingNames: (window.__dswsTest.draftCacheGet(sid)?.pendingFiles ?? []).map((f) => f.name),
+          }
+
+          // 2. Mount again without fileUpload (cannot resume yet) and unmount immediately:
+          // pendingFiles must still stay intact.
+          window.__dswsTest.render('cellView', root, {
+            sessions,
+            sessionId: sid,
+            fileUpload: null,
+            remote: undefined,
+            readBusyEnter: () => false,
+            active: true,
+            stopSequenceMs: 500,
+          })
+          await new Promise((done) => setTimeout(done, 100))
+          window.__dswsTest.unmount(root)
+          const afterNoUploadUnmount = (window.__dswsTest.draftCacheGet(sid)?.pendingFiles ?? []).map((f) => f.name)
+
+          // 3. Mount a third time with a settling upload service: queued.txt resumes and finishes.
+          const readyUpload = {
+            upload: async (_s, file) => ({
+              ok: true,
+              value: { receiptId: 'rcpt-resumed', file: { bytes: file.size } },
+            }),
+          }
+          window.__dswsTest.render('cellView', root, {
+            sessions,
+            sessionId: sid,
+            fileUpload: readyUpload,
+            remote: undefined,
+            readBusyEnter: () => false,
+            active: true,
+            stopSequenceMs: 500,
+          })
+          await new Promise((done) => setTimeout(done, 200))
+          const filesText = root.querySelector('[data-dsws-files]')?.innerText ?? ''
+          const readyReceipts = (window.__dswsTest.draftCacheGet(sid)?.readyFiles ?? []).map((f) => f.receiptId)
+          const remainingPending = window.__dswsTest.draftCacheGet(sid)?.pendingFiles?.length ?? -1
+          return {
+            afterImmediateUnmount,
+            afterNoUploadUnmount,
+            filesText,
+            readyReceipts,
+            remainingPending,
+          }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.clearDraftCache()
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.afterImmediateUnmount.uploadCalls, 1)
+    assert.equal(
+      result.afterImmediateUnmount.sawEmptyDuringMount,
+      false,
+      'mount commit sync must not clear pendingFiles before resumed rows commit',
+    )
+    assert.deepEqual(result.afterImmediateUnmount.pendingNames, ['queued.txt'])
+    assert.deepEqual(result.afterNoUploadUnmount, ['queued.txt'])
+    assert.ok(result.filesText.includes('queued.txt'))
+    assert.deepEqual(result.readyReceipts, ['rcpt-resumed'])
+    assert.equal(result.remainingPending, 0)
+  })
+
+  it('guards in-flight send settlement by revision and aborts image encoding on unmount', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const wasInSplit = window.__dswsInSplit === true
+        if (wasInSplit) {
+          window.__dswsToggle?.()
+          await new Promise((done) => setTimeout(done, 100))
+        }
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        window.__dswsTest.clearDraftCache()
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem('dsws.draft.A')
+        localStorage.removeItem('dsws.draft.B')
+        const root = document.createElement('div')
+        root.style.width = '800px'
+        root.style.height = '400px'
+        document.body.append(root)
+        const imgRoot = document.createElement('div')
+        imgRoot.style.width = '400px'
+        imgRoot.style.height = '300px'
+        document.body.append(imgRoot)
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(1, 2)
+          localStorage.setItem(
+            'dsws-layout',
+            JSON.stringify({
+              rows: 1,
+              cols: 2,
+              cells: [{ t: 'session', id: 'A' }, { t: 'session', id: 'B' }],
+              activeCell: 0,
+              mode: 'review',
+              inSplit: true,
+            }),
+          )
+          window.__dswsTest.setMode('review')
+          const resolvers = new Map()
+          const catalogSnap = {
+            phase: 'ready',
+            ids: ['A', 'B', 'X', 'Y'],
+            byId: {
+              A: { id: 'A', title: 'Session A', running: false },
+              B: { id: 'B', title: 'Session B', running: false },
+              X: { id: 'X', title: 'Session X', running: false },
+              Y: { id: 'Y', title: 'Session Y', running: false },
+            },
+          }
+          const wsSnap = { phase: 'ready', items: [], archivedSessionIds: [] }
+          const snaps = new Map()
+          const eventSnap = { entries: [] }
+          const retainInfoSnap = { retainedBy: {} }
+          const sessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+            retain: (id) => {
+              if (!snaps.has(id)) snaps.set(id, { running: false })
+              return {
+                ready: Promise.resolve({
+                  session: {
+                    sessionId: id,
+                    subscribe: () => () => {},
+                    getSnapshot: () => snaps.get(id),
+                    prompt: () =>
+                      new Promise((resolve) => {
+                        resolvers.set(id, resolve)
+                      }),
+                  },
+                  eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+                }),
+                release: () => {},
+              }
+            },
+            retainInfo: () => ({ subscribe: () => () => {}, getSnapshot: () => retainInfoSnap }),
+            create: async () => 'unused',
+          }
+          const workspaces = { list: { subscribe: () => () => {}, getSnapshot: () => wsSnap } }
+          let statusSnap = new Map()
+          const statusListeners = new Set()
+          const setPending = (ids) => {
+            const next = new Map()
+            for (const id of ids) {
+              next.set(id, {
+                pendingInteraction: {
+                  kind: 'approval',
+                  key: 'app-' + id,
+                  sessionId: id,
+                  toolName: 'bash',
+                  answerable: true,
+                  answer: async () => {},
+                },
+              })
+            }
+            statusSnap = next
+            for (const cb of statusListeners) cb()
+          }
+          const statusStore = {
+            subscribe: (cb) => { statusListeners.add(cb); return () => statusListeners.delete(cb) },
+            getSnapshot: () => statusSnap,
+          }
+          window.__dswsTest.render('splitMain', root, {
+            statusStore,
+            __sessions: sessions,
+            __workspaces: workspaces,
+            __fileUpload: null,
+            __uiSession: null,
+            __uiWorkspace: { openSession: () => {} },
+            __keepSplit: () => {},
+            __remote: undefined,
+            __readBusyEnter: () => false,
+            __stopSequenceMs: 500,
+          })
+          const cells = () => [...root.querySelectorAll('.dsws-cell')]
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(cells()[0]?.querySelector('textarea')) && Boolean(cells()[1]?.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const typeIn = (cell, text) => {
+            const area = cell.querySelector('textarea')
+            setValue.call(area, text)
+            area.dispatchEvent(new Event('input', { bubbles: true }))
+          }
+
+          // Start delayed sends on both A (will be edited after restore) and B (will stay unedited).
+          typeIn(cells()[0], 'first send on A')
+          typeIn(cells()[1], 'first send on B')
+          await new Promise((done) => setTimeout(done, 50))
+          cells()[0].querySelector('button[aria-label="发送"]')?.click()
+          cells()[1].querySelector('button[aria-label="发送"]')?.click()
+          await new Promise((done) => setTimeout(done, 60))
+
+          // Evict both A and B.
+          setPending(['X', 'Y'])
+          await new Promise((done) => setTimeout(done, 100))
+
+          // B's send succeeds while B is unmounted (and unedited): cache for B must clear.
+          resolvers.get('B')?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 60))
+
+          // Restore A (Y done -> [X, A]), edit a brand new draft in A, then settle A's OLD send.
+          setPending(['X'])
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(cells()[1]?.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          typeIn(cells()[1], 'brand new draft for A')
+          await new Promise((done) => setTimeout(done, 50))
+          resolvers.get('A')?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 80))
+
+          // Restore B too (X done -> [B, A]) and also bounce A through another eviction/restore.
+          setPending([])
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(cells()[0]?.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const bRestoredText = cells()[0].querySelector('textarea')?.value ?? 'MISSING'
+          const aNewText = cells()[1].querySelector('textarea')?.value ?? 'MISSING'
+          setPending(['X', 'Y'])
+          await new Promise((done) => setTimeout(done, 80))
+          setPending([])
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(cells()[1]?.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const aAfterSecondRestore = cells()[1].querySelector('textarea')?.value ?? 'MISSING'
+
+          // Part 2: unmounting during async image encoding must abort before calling session.prompt().
+          let encodePromptCalls = 0
+          const imgSid = 's-encode-abort'
+          const imgCatalog = {
+            phase: 'ready',
+            ids: [imgSid],
+            byId: { [imgSid]: { id: imgSid, title: 'Img Session', running: false } },
+          }
+          const imgSnap = { running: false }
+          const imgSessions = {
+            list: { subscribe: () => () => {}, getSnapshot: () => imgCatalog },
+            retain: () => ({
+              ready: Promise.resolve({
+                session: {
+                  sessionId: imgSid,
+                  subscribe: () => () => {},
+                  getSnapshot: () => imgSnap,
+                  prompt: async () => {
+                    encodePromptCalls += 1
+                    return { ok: true }
+                  },
+                },
+                eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+              }),
+              release: () => {},
+            }),
+          }
+          const pngBytes = Uint8Array.from(
+            atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII='),
+            (c) => c.charCodeAt(0),
+          )
+          window.__dswsTest.draftCachePatch(imgSid, {
+            imageFiles: [new File([pngBytes], 'encode.png', { type: 'image/png' })],
+          })
+          const OrigFileReader = window.FileReader
+          let finishRead = null
+          window.FileReader = class SlowFileReader {
+            readAsDataURL() {
+              finishRead = () => {
+                this.result = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII='
+                this.onload?.()
+              }
+            }
+          }
+          try {
+            window.__dswsTest.render('cellView', imgRoot, {
+              sessions: imgSessions,
+              sessionId: imgSid,
+              fileUpload: null,
+              remote: undefined,
+              readBusyEnter: () => false,
+              active: true,
+              stopSequenceMs: 500,
+            })
+            for (let i = 0; i < 25; i += 1) {
+              if (Boolean(imgRoot.querySelector('[data-dsws-draft-thumb]'))) break
+              await new Promise((done) => setTimeout(done, 40))
+            }
+            imgRoot.querySelector('button[aria-label="发送"]')?.click()
+            await new Promise((done) => setTimeout(done, 40))
+            // Unmount while image encoding is still pending, then let FileReader finish.
+            window.__dswsTest.unmount(imgRoot)
+            finishRead?.()
+            await new Promise((done) => setTimeout(done, 80))
+          } finally {
+            window.FileReader = OrigFileReader
+          }
+          const imgStillCached = (window.__dswsTest.draftCacheGet(imgSid)?.imageFiles ?? []).length
+
+          return {
+            bRestoredText,
+            aNewText,
+            aAfterSecondRestore,
+            encodePromptCalls,
+            imgStillCached,
+          }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.unmount(imgRoot)
+          window.__dswsTest.clearDraftCache()
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem('dsws.draft.A')
+          localStorage.removeItem('dsws.draft.B')
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          root.remove()
+          imgRoot.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.bRestoredText, '', 'accepted old send on unedited B must not resurrect')
+    assert.equal(result.aNewText, 'brand new draft for A')
+    assert.equal(result.aAfterSecondRestore, 'brand new draft for A')
+    assert.equal(result.encodePromptCalls, 0, 'unmounting during encode must abort before prompt')
+    assert.equal(result.imgStillCached, 1, 'aborted image send must keep cached image draft')
+  })
+
+  it('syncs drafts across two tiles bound to one Session and pairs blob URL create/revoke', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        window.__dswsTest.clearDraftCache()
+        const sid = 's-two-tiles-sync'
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        root1.style.height = '300px'
+        root2.style.height = '300px'
+        document.body.append(root1, root2)
+        const origCreate = URL.createObjectURL.bind(URL)
+        const origRevoke = URL.revokeObjectURL.bind(URL)
+        const createdUrls = []
+        const revokedUrls = []
+        URL.createObjectURL = (blob) => {
+          const url = origCreate(blob)
+          createdUrls.push(url)
+          return url
+        }
+        URL.revokeObjectURL = (url) => {
+          revokedUrls.push(url)
+          return origRevoke(url)
+        }
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, title: 'Shared Session', running: false } },
+        }
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            sessionId: sid,
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: async () => ({ ok: true }),
+          },
+          eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        const fileUpload = {
+          upload: async (_s, file) => ({
+            ok: true,
+            value: { receiptId: 'rcpt-' + file.name, file: { bytes: file.size } },
+          }),
+        }
+        const props = {
+          sessions,
+          sessionId: sid,
+          fileUpload,
+          remote: undefined,
+          readBusyEnter: () => false,
+          active: true,
+          stopSequenceMs: 500,
+        }
+        try {
+          window.__dswsTest.render('cellView', root1, props)
+          window.__dswsTest.render('cellView', root2, props)
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(root1.querySelector('textarea')) && Boolean(root2.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const area1 = root1.querySelector('textarea')
+          setValue.call(area1, 'unified draft text')
+          area1.dispatchEvent(new Event('input', { bubbles: true }))
+
+          const pngBytes = Uint8Array.from(
+            atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII='),
+            (c) => c.charCodeAt(0),
+          )
+          const inputs2 = root2.querySelectorAll('input[type="file"]')
+          const imgTransfer = new DataTransfer()
+          imgTransfer.items.add(new File([pngBytes], 'sync.png', { type: 'image/png' }))
+          inputs2[0].files = imgTransfer.files
+          inputs2[0].dispatchEvent(new Event('change', { bubbles: true }))
+          const docTransfer = new DataTransfer()
+          docTransfer.items.add(new File(['sync body'], 'sync.txt', { type: 'text/plain' }))
+          inputs2[1].files = docTransfer.files
+          inputs2[1].dispatchEvent(new Event('change', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 150))
+
+          const tile1 = {
+            text: root1.querySelector('textarea')?.value ?? '',
+            images: [...root1.querySelectorAll('[data-dsws-draft-thumb]')].map((img) => img.alt),
+            files: root1.querySelector('[data-dsws-files]')?.innerText ?? '',
+          }
+          const tile2 = {
+            text: root2.querySelector('textarea')?.value ?? '',
+            images: [...root2.querySelectorAll('[data-dsws-draft-thumb]')].map((img) => img.alt),
+            files: root2.querySelector('[data-dsws-files]')?.innerText ?? '',
+          }
+
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          await new Promise((done) => setTimeout(done, 40))
+          return {
+            tile1,
+            tile2,
+            createdCount: createdUrls.length,
+            revokedCount: revokedUrls.length,
+          }
+        } finally {
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          URL.createObjectURL = origCreate
+          URL.revokeObjectURL = origRevoke
+          window.__dswsTest.clearDraftCache()
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem('dsws.draft.' + sid)
+          root1.remove()
+          root2.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.tile1.text, 'unified draft text')
+    assert.deepEqual(result.tile1.images, ['sync.png'])
+    assert.ok(result.tile1.files.includes('sync.txt'))
+    assert.equal(result.tile2.text, 'unified draft text')
+    assert.deepEqual(result.tile2.images, ['sync.png'])
+    assert.ok(result.tile2.files.includes('sync.txt'))
+    assert.ok(
+      result.createdCount >= 2,
+      `expected >= 2 created blob URLs, got ${result.createdCount}`,
+    )
+    assert.equal(result.revokedCount, result.createdCount, 'every created blob URL must be revoked')
+  })
+
+  it('preserves concurrent slow uploads across sibling tiles, blocks premature send, and syncs expand purely', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        window.__dswsTest.clearDraftCache()
+        const sid = 's-two-tiles-concurrent-upload'
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        const root3 = document.createElement('div')
+        root1.style.height = '300px'
+        root2.style.height = '300px'
+        root3.style.height = '300px'
+        document.body.append(root1, root2, root3)
+
+        const origConsoleError = console.error.bind(console)
+        const consoleErrors = []
+        console.error = (...args) => {
+          consoleErrors.push(args.map((arg) => String(arg)).join(' '))
+          origConsoleError(...args)
+        }
+
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, title: 'Concurrent Upload Session', running: false } },
+        }
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        let promptCalls = 0
+        const binding = {
+          session: {
+            sessionId: sid,
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: async () => {
+              promptCalls += 1
+              return { ok: true }
+            },
+          },
+          eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        let allowSlowSettle = false
+        let slowAttempts = 0
+        const fileUpload = {
+          upload: async (_s, file, _name, signal) => {
+            if (file.name === 'slow.txt') {
+              slowAttempts += 1
+              if (!allowSlowSettle) {
+                return await new Promise((resolve) => {
+                  signal?.addEventListener('abort', () => resolve({ ok: false, error: 'aborted' }))
+                })
+              }
+            }
+            return {
+              ok: true,
+              value: { receiptId: 'rcpt-' + file.name, file: { bytes: file.size } },
+            }
+          },
+        }
+        const props = {
+          sessions,
+          sessionId: sid,
+          fileUpload,
+          remote: undefined,
+          readBusyEnter: () => false,
+          active: true,
+          stopSequenceMs: 500,
+        }
+
+        try {
+          window.__dswsTest.render('cellView', root1, props)
+          window.__dswsTest.render('cellView', root2, props)
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(root1.querySelector('textarea')) && Boolean(root2.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+
+          // Start a slow upload on tile 1.
+          const slowTransfer = new DataTransfer()
+          slowTransfer.items.add(new File(['slow body'], 'slow.txt', { type: 'text/plain' }))
+          const fileInput1 = root1.querySelectorAll('input[type="file"]')[1]
+          fileInput1.files = slowTransfer.files
+          fileInput1.dispatchEvent(new Event('change', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 80))
+
+          // On tile 2, type text and upload fast.txt (settles immediately and syncs).
+          const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+          const area2 = root2.querySelector('textarea')
+          setValue.call(area2, 'do not send early')
+          area2.dispatchEvent(new Event('input', { bubbles: true }))
+          const fastTransfer = new DataTransfer()
+          fastTransfer.items.add(new File(['fast body'], 'fast.txt', { type: 'text/plain' }))
+          const fileInput2 = root2.querySelectorAll('input[type="file"]')[1]
+          fileInput2.files = fastTransfer.files
+          fileInput2.dispatchEvent(new Event('change', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 150))
+
+          const pendingAfterFastSync = (window.__dswsTest.draftCacheGet(sid)?.pendingFiles ?? []).map(
+            (file) => file.name,
+          )
+          const tile1FilesText = root1.querySelector('[data-dsws-files]')?.innerText ?? ''
+          const tile2SendBtn = area2.nextElementSibling?.nextElementSibling
+          const tile2SendDisabled = tile2SendBtn?.disabled === true
+          tile2SendBtn?.click()
+          await new Promise((done) => setTimeout(done, 50))
+          const promptCallsWhileSlowUploading = promptCalls
+
+          // Toggle expand on tile 1 and ensure tile 2 syncs without React cross-render warnings.
+          const expandBtn1 = root1.querySelector('textarea')?.nextElementSibling
+          const expandBtn2 = area2.nextElementSibling
+          expandBtn1?.click()
+          await new Promise((done) => setTimeout(done, 80))
+          const expanded1 = expandBtn1?.getAttribute('aria-expanded')
+          const expanded2 = expandBtn2?.getAttribute('aria-expanded')
+
+          // Unmount both tiles; slow.txt must remain cached in pendingFiles for remount resume.
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          await new Promise((done) => setTimeout(done, 60))
+          const pendingAfterBothUnmount = (window.__dswsTest.draftCacheGet(sid)?.pendingFiles ?? []).map(
+            (file) => file.name,
+          )
+
+          // Remount on tile 3 with slow.txt allowed to settle; both files become ready.
+          allowSlowSettle = true
+          window.__dswsTest.render('cellView', root3, props)
+          for (let i = 0; i < 25; i += 1) {
+            const cached = window.__dswsTest.draftCacheGet(sid)
+            if (cached && cached.pendingFiles.length === 0 && cached.readyFiles.length === 2) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+          const tile3FilesText = root3.querySelector('[data-dsws-files]')?.innerText ?? ''
+          const tile3SendDisabled =
+            root3.querySelector('textarea')?.nextElementSibling?.nextElementSibling?.disabled === true
+          const readyNamesAfterResume = (window.__dswsTest.draftCacheGet(sid)?.readyFiles ?? []).map(
+            (file) => file.name,
+          )
+
+          return {
+            pendingAfterFastSync,
+            tile1HasFast: tile1FilesText.includes('fast.txt'),
+            tile1HasSlow: tile1FilesText.includes('slow.txt'),
+            tile2SendDisabled,
+            promptCallsWhileSlowUploading,
+            expanded1,
+            expanded2,
+            renderWarnings: consoleErrors.filter((line) =>
+              line.includes('Cannot update a component'),
+            ),
+            pendingAfterBothUnmount,
+            readyNamesAfterResume,
+            tile3HasFast: tile3FilesText.includes('fast.txt'),
+            tile3HasSlow: tile3FilesText.includes('slow.txt'),
+            tile3SendDisabled,
+            slowAttempts,
+          }
+        } finally {
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          window.__dswsTest.unmount(root3)
+          console.error = origConsoleError
+          window.__dswsTest.clearDraftCache()
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem('dsws.draft.' + sid)
+          root1.remove()
+          root2.remove()
+          root3.remove()
+        }
+      })()`,
+    )
+    assert.deepEqual(result.pendingAfterFastSync, ['slow.txt'])
+    assert.equal(result.tile1HasFast, true)
+    assert.equal(result.tile1HasSlow, true)
+    assert.equal(
+      result.tile2SendDisabled,
+      true,
+      'sibling tile must stay blocked while slow upload is active',
+    )
+    assert.equal(result.promptCallsWhileSlowUploading, 0)
+    assert.equal(result.expanded1, 'true')
+    assert.equal(result.expanded2, 'true')
+    assert.deepEqual(result.renderWarnings, [])
+    assert.deepEqual(result.pendingAfterBothUnmount, ['slow.txt'])
+    assert.deepEqual(result.readyNamesAfterResume.sort(), ['fast.txt', 'slow.txt'])
+    assert.equal(result.tile3HasFast, true)
+    assert.equal(result.tile3HasSlow, true)
+    assert.equal(result.tile3SendDisabled, false, 'send must unlock once resumed upload settles')
+    assert.ok(result.slowAttempts >= 2)
+  })
+
+  it('merges same-tick ready uploads across sibling tiles and removes only the deleted file', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        window.__dswsTest.clearDraftCache()
+        const sid = 's-two-tiles-same-tick-ready'
+        const root1 = document.createElement('div')
+        const root2 = document.createElement('div')
+        root1.style.height = '300px'
+        root2.style.height = '300px'
+        document.body.append(root1, root2)
+
+        const catalogSnap = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, title: 'Same Tick Session', running: false } },
+        }
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            sessionId: sid,
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: async () => ({ ok: true }),
+          },
+          eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        const resolvers = new Map()
+        const fileUpload = {
+          upload: (_s, file) =>
+            new Promise((resolve) => {
+              resolvers.set(file.name, () =>
+                resolve({
+                  ok: true,
+                  value: { receiptId: 'rcpt-' + file.name, file: { bytes: file.size } },
+                }),
+              )
+            }),
+        }
+        const props = {
+          sessions,
+          sessionId: sid,
+          fileUpload,
+          remote: undefined,
+          readBusyEnter: () => false,
+          active: true,
+          stopSequenceMs: 500,
+        }
+
+        try {
+          window.__dswsTest.render('cellView', root1, props)
+          window.__dswsTest.render('cellView', root2, props)
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(root1.querySelector('textarea')) && Boolean(root2.querySelector('textarea'))) break
+            await new Promise((done) => setTimeout(done, 40))
+          }
+
+          const transferA = new DataTransfer()
+          transferA.items.add(new File(['body a'], 'a.txt', { type: 'text/plain' }))
+          const input1 = root1.querySelectorAll('input[type="file"]')[1]
+          input1.files = transferA.files
+          input1.dispatchEvent(new Event('change', { bubbles: true }))
+
+          const transferB = new DataTransfer()
+          transferB.items.add(new File(['body b'], 'b.txt', { type: 'text/plain' }))
+          const input2 = root2.querySelectorAll('input[type="file"]')[1]
+          input2.files = transferB.files
+          input2.dispatchEvent(new Event('change', { bubbles: true }))
+
+          for (let i = 0; i < 25; i += 1) {
+            if (resolvers.has('a.txt') && resolvers.has('b.txt')) break
+            await new Promise((done) => setTimeout(done, 30))
+          }
+
+          // Resolve both uploads back-to-back in the exact same synchronous stack.
+          resolvers.get('a.txt')()
+          resolvers.get('b.txt')()
+          await new Promise((done) => setTimeout(done, 150))
+
+          const cacheAfterBoth = (window.__dswsTest.draftCacheGet(sid)?.readyFiles ?? []).map(
+            (row) => row.receiptId,
+          )
+          const tile1AfterBoth = root1.querySelector('[data-dsws-files]')?.innerText ?? ''
+          const tile2AfterBoth = root2.querySelector('[data-dsws-files]')?.innerText ?? ''
+
+          // Manually remove a.txt from tile 1; b.txt must remain in cache and on both tiles.
+          const removeButtons = [...root1.querySelectorAll('[data-dsws-files] button')]
+          const removeA = removeButtons.find((btn) => btn.closest('div,span')?.innerText?.includes('a.txt')) ?? removeButtons[0]
+          removeA?.click()
+          await new Promise((done) => setTimeout(done, 120))
+
+          const cacheAfterRemoveA = (window.__dswsTest.draftCacheGet(sid)?.readyFiles ?? []).map(
+            (row) => row.receiptId,
+          )
+          const tile1AfterRemoveA = root1.querySelector('[data-dsws-files]')?.innerText ?? ''
+          const tile2AfterRemoveA = root2.querySelector('[data-dsws-files]')?.innerText ?? ''
+
+          return {
+            cacheAfterBoth,
+            tile1HasA: tile1AfterBoth.includes('a.txt'),
+            tile1HasB: tile1AfterBoth.includes('b.txt'),
+            tile2HasA: tile2AfterBoth.includes('a.txt'),
+            tile2HasB: tile2AfterBoth.includes('b.txt'),
+            cacheAfterRemoveA,
+            tile1StillHasA: tile1AfterRemoveA.includes('a.txt'),
+            tile1StillHasB: tile1AfterRemoveA.includes('b.txt'),
+            tile2StillHasA: tile2AfterRemoveA.includes('a.txt'),
+            tile2StillHasB: tile2AfterRemoveA.includes('b.txt'),
+          }
+        } finally {
+          window.__dswsTest.unmount(root1)
+          window.__dswsTest.unmount(root2)
+          window.__dswsTest.clearDraftCache()
+          root1.remove()
+          root2.remove()
+        }
+      })()`,
+    )
+    assert.deepEqual(result.cacheAfterBoth.sort(), ['rcpt-a.txt', 'rcpt-b.txt'])
+    assert.equal(result.tile1HasA, true)
+    assert.equal(result.tile1HasB, true)
+    assert.equal(result.tile2HasA, true)
+    assert.equal(result.tile2HasB, true)
+    assert.deepEqual(result.cacheAfterRemoveA, ['rcpt-b.txt'])
+    assert.equal(result.tile1StillHasA, false)
+    assert.equal(result.tile1StillHasB, true)
+    assert.equal(result.tile2StillHasA, false)
+    assert.equal(result.tile2StillHasB, true)
+  })
+
+  it('integrates draft-store mirror push and review eviction without text resurrection or race loss', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const wasInSplit = window.__dswsInSplit === true
+        if (wasInSplit) {
+          window.__dswsToggle?.()
+          await new Promise((done) => setTimeout(done, 100))
+        }
+        const prevLayout = localStorage.getItem('dsws-layout')
+        const prevMode = window.__dswsTest.getMode()
+        const prevGeo = window.__dswsTest.getGeometry()
+        window.__dswsTest.clearDraftCache()
+        window.__dswsTest.resetDraftSync()
+        localStorage.removeItem('dsws.draft.A')
+        localStorage.removeItem('dsws.draft.B')
+
+        const root = document.createElement('div')
+        root.style.width = '800px'
+        root.style.height = '400px'
+        document.body.append(root)
+
+        const mainDrafts = { A: '', B: '' }
+        const mirrorListeners = { A: new Set(), B: new Set() }
+        const mirrorSnaps = { A: { draft: '' }, B: { draft: '' } }
+        const setMainDraft = (id, text) => {
+          mainDrafts[id] = text
+          mirrorSnaps[id] = { draft: text }
+          for (const cb of mirrorListeners[id] ?? []) cb()
+        }
+        const conversation = {
+          input: {
+            for: (scope) => {
+              const id = scope?.sessionId ?? 'A'
+              return {
+                state: {
+                  subscribe: (cb) => {
+                    if (!mirrorListeners[id]) mirrorListeners[id] = new Set()
+                    mirrorListeners[id].add(cb)
+                    return () => mirrorListeners[id].delete(cb)
+                  },
+                  getSnapshot: () => mirrorSnaps[id] ?? { draft: '' },
+                },
+              }
+            },
+            requestDraftInitialization: (binding, { prompt }) => {
+              const id = binding?.session?.sessionId ?? 'A'
+              if ((mainDrafts[id] ?? '').trim() !== '') return 'preserved'
+              setMainDraft(id, prompt)
+              return 'applied'
+            },
+          },
+        }
+
+        const catalogSnap = {
+          phase: 'ready',
+          ids: ['A', 'B', 'X', 'Y'],
+          byId: {
+            A: { id: 'A', title: 'Session A', running: false },
+            B: { id: 'B', title: 'Session B', running: false },
+            X: { id: 'X', title: 'Session X', running: false },
+            Y: { id: 'Y', title: 'Session Y', running: false },
+          },
+        }
+        const wsSnap = { phase: 'ready', items: [], archivedSessionIds: [] }
+        const snaps = new Map()
+        const eventSnap = { entries: [] }
+        const retainInfoSnap = { retainedBy: {} }
+        let holdPrompt = false
+        let resolveHeldPrompt = null
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalogSnap },
+          scope: (id) => ({ sessionId: id }),
+          retain: (id) => {
+            if (!snaps.has(id)) snaps.set(id, { running: false })
+            return {
+              ready: Promise.resolve({
+                session: {
+                  sessionId: id,
+                  subscribe: () => () => {},
+                  getSnapshot: () => snaps.get(id),
+                  prompt: () => {
+                    if (holdPrompt && id === 'A') {
+                      return new Promise((resolve) => {
+                        resolveHeldPrompt = resolve
+                      })
+                    }
+                    return Promise.resolve({ ok: true })
+                  },
+                },
+                eventSource: { subscribe: () => () => {}, getSnapshot: () => eventSnap },
+              }),
+              release: () => {},
+            }
+          },
+          retainInfo: () => ({ subscribe: () => () => {}, getSnapshot: () => retainInfoSnap }),
+          create: async () => 'unused',
+        }
+        const workspaces = { list: { subscribe: () => () => {}, getSnapshot: () => wsSnap } }
+        let statusSnap = new Map()
+        const statusListeners = new Set()
+        const setPending = (ids) => {
+          const next = new Map()
+          for (const id of ids) {
+            next.set(id, {
+              pendingInteraction: {
+                kind: 'approval',
+                key: 'app-' + id,
+                sessionId: id,
+                toolName: 'bash',
+                answerable: true,
+                answer: async () => {},
+              },
+            })
+          }
+          statusSnap = next
+          for (const cb of statusListeners) cb()
+        }
+        const statusStore = {
+          subscribe: (cb) => {
+            statusListeners.add(cb)
+            return () => statusListeners.delete(cb)
+          },
+          getSnapshot: () => statusSnap,
+        }
+        const fileUpload = {
+          upload: async (_s, file) => ({
+            ok: true,
+            value: { receiptId: 'rcpt-' + file.name, file: { bytes: file.size } },
+          }),
+        }
+        const mountSplit = () => {
+          window.__dswsTest.render('splitMain', root, {
+            statusStore,
+            __sessions: sessions,
+            __workspaces: workspaces,
+            __fileUpload: fileUpload,
+            __uiSession: null,
+            __uiWorkspace: { openSession: () => {} },
+            __keepSplit: () => {},
+            __remote: undefined,
+            __readBusyEnter: () => false,
+            __stopSequenceMs: 500,
+            __getConversation: () => conversation,
+          })
+        }
+        const cells = () => [...root.querySelectorAll('.dsws-cell')]
+        const findCell = (title) =>
+          cells().find((cell) => (cell.querySelector('[data-dsws-header]')?.innerText ?? '').includes(title))
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+        const typeInCell = (cell, text) => {
+          const area = cell.querySelector('textarea')
+          setValue.call(area, text)
+          area.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+        const waitBoth = async () => {
+          for (let i = 0; i < 25; i += 1) {
+            if (Boolean(cells()[0]?.querySelector('textarea')) && Boolean(cells()[1]?.querySelector('textarea'))) return
+            await new Promise((done) => setTimeout(done, 40))
+          }
+        }
+        const evictAndRestore = async () => {
+          setPending(['X', 'Y'])
+          await new Promise((done) => setTimeout(done, 120))
+          setPending(['X'])
+          await new Promise((done) => setTimeout(done, 100))
+          setPending([])
+          await waitBoth()
+          await new Promise((done) => setTimeout(done, 80))
+        }
+        const pngBytes = Uint8Array.from(
+          atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII='),
+          (c) => c.charCodeAt(0),
+        )
+
+        try {
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(1, 2)
+          localStorage.setItem(
+            'dsws-layout',
+            JSON.stringify({
+              rows: 1,
+              cols: 2,
+              cells: [{ t: 'session', id: 'A' }, { t: 'session', id: 'B' }],
+              activeCell: 0,
+              mode: 'review',
+              inSplit: true,
+            }),
+          )
+          window.__dswsTest.setMode('review')
+          mountSplit()
+          await waitBoth()
+
+          // 1. Push A's draft to main -> clears A -> review eviction + restore + full remount:
+          // A's pushed text must NEVER resurrect from any cache.
+          typeInCell(findCell('Session A'), 'pushed to main only')
+          await new Promise((done) => setTimeout(done, 80))
+          findCell('Session A').querySelector('[data-dsws-mirror-action="push"]')?.click()
+          await new Promise((done) => setTimeout(done, 80))
+          const mainAfterPush = mainDrafts.A
+          const cellAfterPush = findCell('Session A').querySelector('textarea')?.value ?? 'MISSING'
+
+          await evictAndRestore()
+          const cellAfterEvictRestore = findCell('Session A').querySelector('textarea')?.value ?? 'MISSING'
+          const storageAfterEvictRestore = localStorage.getItem('dsws.draft.A')
+
+          // Full unmount + remount simulating reload.
+          window.__dswsTest.unmount(root)
+          await new Promise((done) => setTimeout(done, 40))
+          mountSplit()
+          await waitBoth()
+          const cellAfterReload = findCell('Session A').querySelector('textarea')?.value ?? 'MISSING'
+
+          // 2. Stage text + image + file on A -> review eviction + restore keeps all three.
+          setMainDraft('A', '')
+          const cellA = findCell('Session A')
+          typeInCell(cellA, 'keep text across eviction')
+          const inputsA = cellA.querySelectorAll('input[type="file"]')
+          const imgTransfer = new DataTransfer()
+          imgTransfer.items.add(new File([pngBytes], 'shot.png', { type: 'image/png' }))
+          inputsA[0].files = imgTransfer.files
+          inputsA[0].dispatchEvent(new Event('change', { bubbles: true }))
+          const docTransfer = new DataTransfer()
+          docTransfer.items.add(new File(['doc body'], 'doc.txt', { type: 'text/plain' }))
+          inputsA[1].files = docTransfer.files
+          inputsA[1].dispatchEvent(new Event('change', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 150))
+
+          await evictAndRestore()
+          const restoredA = findCell('Session A')
+          const restoredBundle = {
+            text: restoredA.querySelector('textarea')?.value ?? 'MISSING',
+            images: [...restoredA.querySelectorAll('[data-dsws-draft-thumb]')].map((img) => img.alt),
+            files: restoredA.querySelector('[data-dsws-files]')?.innerText ?? '',
+          }
+
+          // 3. Start delayed send on A with main draft present -> mirror pull button locks;
+          // evict + restore + edit new text & new image -> old send resolves without wiping new edits.
+          setMainDraft('A', 'main draft waiting')
+          await new Promise((done) => setTimeout(done, 60))
+          holdPrompt = true
+          restoredA.querySelector('button[aria-label="发送"]')?.click()
+          for (let i = 0; i < 25; i += 1) {
+            if (resolveHeldPrompt !== null) break
+            await new Promise((done) => setTimeout(done, 30))
+          }
+          const pullDisabledWhileSending =
+            restoredA.querySelector('[data-dsws-mirror-action="pull"]')?.disabled === true
+
+          await evictAndRestore()
+          const editedA = findCell('Session A')
+          typeInCell(editedA, 'edited after restore')
+          const newImgTransfer = new DataTransfer()
+          newImgTransfer.items.add(new File([pngBytes], 'fresh.png', { type: 'image/png' }))
+          const imgInputAfter = editedA.querySelectorAll('input[type="file"]')[0]
+          imgInputAfter.files = newImgTransfer.files
+          imgInputAfter.dispatchEvent(new Event('change', { bubbles: true }))
+          await new Promise((done) => setTimeout(done, 120))
+
+          // Settle the old delayed send now: neither new text nor new image may be deleted.
+          resolveHeldPrompt?.({ ok: true })
+          await new Promise((done) => setTimeout(done, 120))
+          await evictAndRestore()
+          const finalA = findCell('Session A')
+          const finalBundle = {
+            text: finalA.querySelector('textarea')?.value ?? 'MISSING',
+            images: [...finalA.querySelectorAll('[data-dsws-draft-thumb]')].map((img) => img.alt),
+          }
+
+          return {
+            mainAfterPush,
+            cellAfterPush,
+            cellAfterEvictRestore,
+            storageAfterEvictRestore,
+            cellAfterReload,
+            restoredBundle,
+            pullDisabledWhileSending,
+            finalBundle,
+          }
+        } finally {
+          window.__dswsTest.unmount(root)
+          window.__dswsTest.clearDraftCache()
+          window.__dswsTest.resetDraftSync()
+          localStorage.removeItem('dsws.draft.A')
+          localStorage.removeItem('dsws.draft.B')
+          window.__dswsTest.setMode('display')
+          window.__dswsTest.setGeometry(prevGeo.rows, prevGeo.cols)
+          window.__dswsTest.setMode(prevMode)
+          if (prevLayout === null) localStorage.removeItem('dsws-layout')
+          else localStorage.setItem('dsws-layout', prevLayout)
+          root.remove()
+        }
+      })()`,
+    )
+    assert.equal(result.mainAfterPush, 'pushed to main only')
+    assert.equal(result.cellAfterPush, '')
+    assert.equal(
+      result.cellAfterEvictRestore,
+      '',
+      'pushed draft must not resurrect after review eviction',
+    )
+    assert.equal(result.storageAfterEvictRestore, null)
+    assert.equal(result.cellAfterReload, '', 'pushed draft must not resurrect after reload')
+    assert.equal(result.restoredBundle.text, 'keep text across eviction')
+    assert.deepEqual(result.restoredBundle.images, ['shot.png'])
+    assert.ok(result.restoredBundle.files.includes('doc.txt'))
+    assert.equal(
+      result.pullDisabledWhileSending,
+      true,
+      'mirror pull must stay locked while sending',
+    )
+    assert.equal(result.finalBundle.text, 'edited after restore')
+    assert.ok(result.finalBundle.images.includes('fresh.png'))
+  })
 })
 
 /** Stop one child process and wait for it to release files. */

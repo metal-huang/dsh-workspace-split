@@ -53,6 +53,10 @@ export const CHINESE = {
   'split.settings.row.hint': '默认最多 10 格；调到 10 以上即解锁。修改立即生效。',
   'split.sidebar.hint': '左键切换分屏，右键选网格',
   'split.sidebar.tip.grid': '网格 {{rows}} × {{cols}}',
+  'mode.display': '展示',
+  'mode.review': '批阅',
+  'mode.review.banner': '批阅模式 · 已锁定布局：拖拽 / 新建 / 改绑已禁用，点格子可查看和批阅',
+  'mode.group.aria': '切换展示或批阅模式',
 
   // --- composer / cell content ---
   'composer.placeholder': '输入消息…',
