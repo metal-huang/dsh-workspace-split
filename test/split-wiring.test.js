@@ -118,6 +118,8 @@ const WIRING = [
   'requestDraftInitialization?.(binding, {',
   // Pull (main -> cell) writes only the local draft via updateText.
   'const pullToCell = useCallback(',
+  // Push failure notice clears whenever mainDraft changes or push <-> pull switches.
+  'setMirrorNotice((current) => nextMirrorNotice(current, prev, next))',
 ]
 
 describe('split-cell wiring', () => {

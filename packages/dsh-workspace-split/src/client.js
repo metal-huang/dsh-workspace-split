@@ -109,7 +109,13 @@ import { acknowledgeUnread } from './unread.js'
 
 // ---------- per-Session draft persistence + main-draft mirror ----------
 import { browserStorage, clearDraft, loadDraft, saveDraft } from './draft-store.js'
-import { cellContainsMain, mirrorAction, previewDraft, pushOutcomeMessageKey } from './mirror.js'
+import {
+  cellContainsMain,
+  mirrorAction,
+  nextMirrorNotice,
+  previewDraft,
+  pushOutcomeMessageKey,
+} from './mirror.js'
 
 // ---------- limits ----------
 // One screen holds ten cells at most by default. Six fit comfortably; each
@@ -4372,6 +4378,18 @@ function CellView(props) {
   // Main-composer mirror: the plain-text draft the native composer holds for
   // this Session, read live and only when this cell is bound to a retained one.
   const mainDraft = useMainDraftMirror(getConversation, sessions, sessionId, binding !== null)
+  const mirrorMode = mirrorAction(mainDraft, inputText)
+  const mirrorStateRef = useRef({ mainDraft, action: mirrorMode })
+  // A push failure belongs to the main draft state at the moment of the
+  // attempt: once the main draft changes or the row leaves `push` (`push` <->
+  // `pull` / `null`), clear the notice so emptying the main box later never
+  // resurrects a stale error.
+  useEffect(() => {
+    const prev = mirrorStateRef.current
+    const next = { mainDraft, action: mirrorMode }
+    mirrorStateRef.current = next
+    setMirrorNotice((current) => nextMirrorNotice(current, prev, next))
+  }, [mainDraft, mirrorMode])
   // A: main -> cell. Copies the main projection into the cell's local draft and
   // persists it; an empty cell is filled, a non-empty one gets a blank line then
   // the main text, so neither side loses anything. Never touches the main input.
@@ -6700,6 +6718,7 @@ if (
     image: UserImageThumb,
     drafts: DraftImageStrip,
     mirror: DraftMirrorBar,
+    cellView: CellView,
     picker: SessionPicker,
     empty: EmptyCell,
     creationError: CreationNotice,

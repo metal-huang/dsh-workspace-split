@@ -695,6 +695,111 @@ describe('split composer parity (headless DSH)', { skip }, () => {
     assert.equal(result.pullBlockedStatus, false, 'a push notice does not show on a pull row')
   })
 
+  it('clears a push failure notice once the main draft changes and never revives it on return to push', async () => {
+    const result = await evaluate(
+      page,
+      `(async () => {
+        const root = document.createElement('div')
+        root.style.height = '320px'
+        root.style.display = 'flex'
+        root.style.flexDirection = 'column'
+        document.body.append(root)
+        let inputSnap = { draft: '' }
+        const listeners = new Set()
+        const setMainDraft = (next) => {
+          inputSnap = { draft: next }
+          for (const listener of listeners) listener()
+        }
+        const inputState = {
+          subscribe: (cb) => {
+            listeners.add(cb)
+            return () => listeners.delete(cb)
+          },
+          getSnapshot: () => inputSnap,
+        }
+        const sid = 's-mirror-notice-regression'
+        localStorage.removeItem('dsws-draft:' + sid)
+        const sessionSnap = { running: false }
+        const eventSnap = { entries: [] }
+        const binding = {
+          session: {
+            subscribe: () => () => {},
+            getSnapshot: () => sessionSnap,
+            prompt: async () => ({ ok: true }),
+          },
+          eventSource: {
+            subscribe: () => () => {},
+            getSnapshot: () => eventSnap,
+          },
+        }
+        const catalog = {
+          phase: 'ready',
+          ids: [sid],
+          byId: { [sid]: { id: sid, running: false } },
+        }
+        const sessions = {
+          list: { subscribe: () => () => {}, getSnapshot: () => catalog },
+          scope: () => ({ sessionId: sid }),
+          retain: () => ({ ready: Promise.resolve(binding), release: () => {} }),
+        }
+        const conversation = {
+          input: {
+            for: () => ({ state: inputState }),
+            requestDraftInitialization: () => 'preserved',
+          },
+        }
+        window.__dswsTest.render('cellView', root, {
+          sessions,
+          sessionId: sid,
+          fileUpload: null,
+          remote: null,
+          readBusyEnter: () => false,
+          active: true,
+          stopSequenceMs: 500,
+          getConversation: () => conversation,
+        })
+        await new Promise((done) => setTimeout(done, 150))
+        const textarea = root.querySelector('textarea')
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+        setValue.call(textarea, 'cell unsent draft')
+        textarea.dispatchEvent(new Event('input', { bubbles: true }))
+        await new Promise((done) => setTimeout(done, 80))
+
+        // Failed push shows the blocked notice on the push bar.
+        root.querySelector('[data-dsws-mirror-action="push"]')?.click()
+        await new Promise((done) => setTimeout(done, 80))
+        const afterFailedPush = {
+          mode: root.querySelector('[data-dsws-mirror]')?.getAttribute('data-dsws-mirror') ?? '',
+          notice: root.querySelector('[data-dsws-mirror] [role="status"]')?.textContent ?? '',
+        }
+
+        // Main composer gains text -> switches to pull and clears mirrorNotice.
+        setMainDraft('draft in main composer')
+        await new Promise((done) => setTimeout(done, 80))
+        const duringPull = {
+          mode: root.querySelector('[data-dsws-mirror]')?.getAttribute('data-dsws-mirror') ?? '',
+          notice: root.querySelector('[data-dsws-mirror] [role="status"]')?.textContent ?? '',
+        }
+
+        // Main composer clears -> switches back to push; old failure notice must stay gone.
+        setMainDraft('')
+        await new Promise((done) => setTimeout(done, 80))
+        const backToPush = {
+          mode: root.querySelector('[data-dsws-mirror]')?.getAttribute('data-dsws-mirror') ?? '',
+          notice: root.querySelector('[data-dsws-mirror] [role="status"]')?.textContent ?? '',
+        }
+        localStorage.removeItem('dsws-draft:' + sid)
+        return { afterFailedPush, duringPull, backToPush }
+      })()`,
+    )
+    assert.equal(result.afterFailedPush.mode, 'push')
+    assert.ok(result.afterFailedPush.notice.includes('未导入'))
+    assert.equal(result.duringPull.mode, 'pull')
+    assert.equal(result.duringPull.notice, '')
+    assert.equal(result.backToPush.mode, 'push')
+    assert.equal(result.backToPush.notice, '')
+  })
+
   it('scales the header by tile width but not by a manual zoom override', async () => {
     const result = await evaluate(
       page,

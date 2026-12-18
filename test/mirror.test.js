@@ -13,6 +13,7 @@ import { describe, it } from 'node:test'
 import {
   cellContainsMain,
   mirrorAction,
+  nextMirrorNotice,
   previewDraft,
   pushOutcomeMessageKey,
 } from '../packages/dsh-workspace-split/src/mirror.js'
@@ -134,5 +135,48 @@ describe('previewDraft', () => {
     assert.equal(previewDraft('a'.repeat(41)), `${forty}…`)
     assert.equal(previewDraft('a'.repeat(41), 0), `${forty}…`)
     assert.equal(previewDraft('a'.repeat(41), -5), `${forty}…`)
+  })
+})
+
+describe('nextMirrorNotice', () => {
+  it('keeps an active notice when mainDraft and action are unchanged', () => {
+    const notice = '主输入框已有内容，未导入'
+    const state = { mainDraft: '', action: 'push' }
+    assert.equal(nextMirrorNotice(notice, state, { mainDraft: '', action: 'push' }), notice)
+  })
+
+  it('clears the notice when mainDraft changes or the action switches and stays clear on return to push', () => {
+    const initial = '主输入框已有内容，未导入'
+    const pushState = { mainDraft: '', action: mirrorAction('', 'cell draft') }
+    const pullState = {
+      mainDraft: 'typed in main',
+      action: mirrorAction('typed in main', 'cell draft'),
+    }
+    assert.equal(pushState.action, 'push')
+    assert.equal(pullState.action, 'pull')
+
+    // Main composer gains text -> switches to pull -> notice clears.
+    const afterMainTyped = nextMirrorNotice(initial, pushState, pullState)
+    assert.equal(afterMainTyped, '')
+
+    // Main composer empties again -> returns to push -> stale notice does not reappear.
+    const backToPush = { mainDraft: '', action: mirrorAction('', 'cell draft') }
+    assert.equal(nextMirrorNotice(afterMainTyped, pullState, backToPush), '')
+  })
+
+  it('clears the notice on whitespace-only mainDraft changes and push->null transitions', () => {
+    const notice = '主输入框当前忙碌，未导入'
+    assert.equal(
+      nextMirrorNotice(
+        notice,
+        { mainDraft: '', action: 'push' },
+        { mainDraft: ' ', action: 'push' },
+      ),
+      '',
+    )
+    assert.equal(
+      nextMirrorNotice(notice, { mainDraft: '', action: 'push' }, { mainDraft: '', action: null }),
+      '',
+    )
   })
 })

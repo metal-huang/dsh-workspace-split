@@ -103,3 +103,21 @@ export function pushOutcomeMessageKey(result) {
   if (result === 'blocked') return 'composer.mirror.importBusy'
   return 'composer.mirror.importUnavailable'
 }
+
+/**
+ * Reconcile a push-failure notice after a draft or mirror-action change.
+ *
+ * A failure notice describes why one `push` attempt was rejected against the
+ * main draft present then. Once `mainDraft` changes or the offered action
+ * switches (`push` <-> `pull` / `null`), the notice is stale and must clear so
+ * emptying the main composer later never resurrects an old error.
+ * @param notice - currently stored failure message, or ''.
+ * @param prev - previous `{ mainDraft, action }` observation.
+ * @param next - current `{ mainDraft, action }` observation.
+ * @returns the notice to keep, or '' once invalidated.
+ */
+export function nextMirrorNotice(notice, prev, next) {
+  if (typeof notice !== 'string' || notice === '') return ''
+  if (!prev || !next) return ''
+  return prev.mainDraft === next.mainDraft && prev.action === next.action ? notice : ''
+}
