@@ -31,28 +31,26 @@ product coherent.
 
 ## Development setup
 
-Requires Node.js (current LTS) and npm.
+Requires Node.js (current LTS) and pnpm.
 
 ```bash
-# The repo root and the plugin package have separate dependencies: install both.
-npm install                                   # repo tooling (lint, gate, prettier)
-cd packages/dsh-workspace-split && npm install && cd ../..
-npm run build        # rebuild packages/dsh-workspace-split/client.js
-npm run check        # lint + duplication + format + tests
-npm run test:e2e     # browser E2E; needs a local Chrome/Chromium
+pnpm install         # repo tooling (lint, gate, prettier) + workspace package deps
+pnpm run build       # rebuild packages/dsh-workspace-split/client.js
+pnpm run check       # lint + duplication + format + tests
+pnpm run test:e2e    # browser E2E; needs a local Chrome/Chromium
 ```
 
-The root `package.json` has no `workspaces` field, so the plugin's own
-`node_modules` (esbuild, katex, mdast, …) is not installed by a root-only
-`npm install`. Skipping the package install makes `npm run build`, `npm run
-check`, and `npm run test:e2e` fail on a missing `esbuild`.
+`pnpm-workspace.yaml` includes `packages/*`, so a single `pnpm install` at the
+repo root installs both the repo tooling and the plugin's own dependencies
+(esbuild, katex, mdast, …). Skipping the install makes `pnpm run build`,
+`pnpm run check`, and `pnpm run test:e2e` fail on a missing `esbuild`.
 
 Useful details:
 
 - `packages/dsh-workspace-split/src/client.js` is the source. The build writes
   `packages/dsh-workspace-split/client.js` (the package root); that file is
   generated, not tracked, and must never be edited by hand.
-- `npm run check` is the gate reviewers run. Fix errors; do not raise the
+- `pnpm run check` is the gate reviewers run. Fix errors; do not raise the
   baselines in `gate/` to make a warning disappear.
 - Pure logic lives in small modules (`composer-images.js`, `transcript.js`,
   `zoom.js`, `session-state.js`, …) and has unit tests. Add tests there when
@@ -62,7 +60,7 @@ Useful details:
   `node test/dsh-contract.test.js` (set `DSH_CONTRACT_ROOT` to point at another
   install). It skips when DSH is absent.
 - Web development uses the web profile and links the package directory; the
-  desktop profile links `.release/` and only changes after `npm run release`.
+  desktop profile links `.release/` and only changes after `pnpm run release`.
 - Repository internals, gate baselines, and release steps are described in
   [AGENTS.md](AGENTS.md).
 
@@ -70,13 +68,13 @@ Useful details:
 
 A pull request is a claim that the change works. Back the claim with evidence:
 
-- **Build and run it.** `npm install` (root and package), `npm run build`, and
-  `npm run check` must pass locally, and for UI changes `npm run test:e2e` too
+- **Build and run it.** `pnpm install`, `pnpm run build`, and
+  `pnpm run check` must pass locally, and for UI changes `pnpm run test:e2e` too
   (that group skips when no local Chrome/Chromium is present — say so in the PR).
   Then load the plugin in a real DSH web profile and exercise the behaviour you
   changed. Syntax checks or pre-commit hooks alone are not verification; "no
   local build was performed" is not an acceptable validation note. A docs-only
-  pull request needs only `npm run check`; no profile run is required.
+  pull request needs only `pnpm run check`; no profile run is required.
 - **Verify platform APIs before coding against them.** This plugin runs inside
   DSH and may only use what the target DSH version actually ships. Confirm that
   every method and option you call exists there: read the platform source or
@@ -104,7 +102,7 @@ A pull request is a claim that the change works. Back the claim with evidence:
 - Fill in the pull request template. Link the issue with `Fixes #123` when one
   exists.
 - Meet the [verification requirements](#verification-requirements) and paste
-  the output of `npm run check`. For UI changes, include a before/after
+  the output of `pnpm run check`. For UI changes, include a before/after
   screenshot or recording and say how you tested it.
 - Do not commit generated files (`packages/*/client.js`, `.release/`) or
   unrelated formatting changes.

@@ -55,7 +55,7 @@ for (const row of perFile) {
 }
 
 if (baseline === undefined) {
-  console.log('\nno baseline yet — run `npm run ratchet:tighten` to create it')
+  console.log('\nno baseline yet — run `pnpm run ratchet:tighten` to create it')
   console.log(`errors=${errors} warnings=${warnings}`)
   process.exit(errors === 0 ? 0 : 1)
 }
@@ -77,7 +77,7 @@ if (errors > 0) {
 }
 if (warnings > ceiling) {
   console.error(`\nlint failed: ${warnings} warnings exceeds the baseline of ${ceiling}`)
-  console.error('fix them, or run `npm run ratchet:tighten` only after they are genuinely cleaned')
+  console.error('fix them, or run `pnpm run ratchet:tighten` only after they are genuinely cleaned')
   process.exit(1)
 }
 console.log('  ok')

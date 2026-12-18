@@ -8,7 +8,7 @@
  * only renamed into place once it is complete, so a crash or a locked file
  * leaves the previous snapshot intact.
  *
- * Usage: npm run release
+ * Usage: pnpm run release
  */
 
 import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'

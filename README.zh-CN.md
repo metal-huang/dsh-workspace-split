@@ -37,8 +37,8 @@ dsh plugin add @metal-huang/dsh-workspace-split
 ```bash
 git clone https://github.com/metal-huang/dsh-workspace-split.git
 cd dsh-workspace-split
-npm install
-cd packages/dsh-workspace-split && npm install && npm run build
+pnpm install
+pnpm run build
 dsh plugin add "$PWD/packages/dsh-workspace-split"
 ```
 
@@ -67,13 +67,13 @@ dsh plugin add "$PWD/packages/dsh-workspace-split"
 ## 开发
 
 ```bash
-npm install          # 仓库工具链
-npm run check        # 门禁：lint + 重复代码 + 格式 + 测试
-npm run build        # 重建客户端产物
-npm run release      # 发布桌面 profile 用的快照
+pnpm install          # 仓库工具链 + workspace
+pnpm run check        # 门禁：lint + 重复代码 + 格式 + 测试
+pnpm run build        # 重建客户端产物
+pnpm run release      # 发布桌面 profile 用的快照
 ```
 
-`packages/dsh-workspace-split/src/client.js` 是源码；构建产物 `packages/dsh-workspace-split/client.js` 由 `npm run build` 生成，**不要手改**也不入库。仓库规则见 [AGENTS.md](AGENTS.md)。
+`packages/dsh-workspace-split/src/client.js` 是源码；构建产物 `packages/dsh-workspace-split/client.js` 由 `pnpm run build` 生成，**不要手改**也不入库。仓库规则见 [AGENTS.md](AGENTS.md)。
 
 ## 贡献
 

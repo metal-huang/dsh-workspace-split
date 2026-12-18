@@ -19,7 +19,7 @@ packages/dsh-workspace-split/
 │   ├── i18n.js       # 取词函数
 │   ├── messages.js   # 中文词表
 │   └── locale/en.json# 英文覆盖
-├── client.js         # 客户端产物（GENERATED，不入库；npm run build 生成）
+├── client.js         # 客户端产物（GENERATED，不入库；pnpm run build 生成）
 ├── build.mjs         # esbuild 打包脚本
 └── cordis.patch.yml  # 插件行
 ```
@@ -30,8 +30,8 @@ packages/dsh-workspace-split/
 ## 三条不能破的
 
 **1. 不手改产物，产物也不入库。** `packages/dsh-workspace-split/client.js` 由
-`npm run build` 从 `src/` 生成，`.gitignore` 已挡住它。改完 `src/` 在包目录跑一次
-构建（或 `npm install`，包的 `prepare` 会自动构建）就能在 web profile 里看到变化。
+`pnpm run build` 从 `src/` 生成，`.gitignore` 已挡住它。改完 `src/` 在包目录跑一次
+构建（或 `pnpm install`，包的 `prepare` 会自动构建）就能在 web profile 里看到变化。
 npm 上那份也一样：CI 与 `prepare` 都在打包前重建，所以它永远和 tag 里的源码同源。
 `test/artifact.test.js` 校验的是构建结果本身——loader envelope、只 `require` 平台
 模块、两次构建逐字节一致、产物不被 git 跟踪——不再比对某个提交里的文件。
@@ -40,15 +40,15 @@ npm 上那份也一样：CI 与 `prepare` 都在打包前重建，所以它永�
 提交前 `git diff --cached --stat` 逐条对一遍：暂存区里每个路径，都得是自己这轮改的。
 发现陌路径就 `git reset HEAD <路径>` 摘掉。
 
-**3. 提交前跑 `npm run check`。** 钩子只检查暂存区，全局数字要自己看。
+**3. 提交前跑 `pnpm run check`。** 钩子只检查暂存区，全局数字要自己看。
 
 ## 门禁
 
 ```bash
-npm run check        # 全档：lint + 重复代码 + 格式 + 测试
-npm run check:fast   # 跳过测试
-npm run test:e2e     # 浏览器 E2E（需要本机 Chrome/Chromium，找不到会跳过）
-npm run build        # 重建产物
+pnpm run check        # 全档：lint + 重复代码 + 格式 + 测试
+pnpm run check:fast   # 跳过测试
+pnpm run test:e2e     # 浏览器 E2E（需要本机 Chrome/Chromium，找不到会跳过）
+pnpm run build        # 重建产物
 ```
 
 判定依据是**基线文件**，不是任何文档里的数字（数字会随收紧变化）：
@@ -60,7 +60,7 @@ npm run build        # 重建产物
 | 格式豁免清单 | `gate/format_baseline.json` |
 | 构建产物契约 | `test/artifact.test.js` |
 
-`npm run ratchet:tighten` **只向下写**：测出来比基线高只报警、不落盘。
+`pnpm run ratchet:tighten` **只向下写**：测出来比基线高只报警、不落盘。
 基线只在确有必要时用 `--seed` 上调，并在提交信息里写明理由。
 
 三条硬线：
@@ -95,7 +95,7 @@ type(scope): description
 ## 发布
 
 ```bash
-npm run release      # 构建 + 复制到 .release/，桌面 profile 用的快照
+pnpm run release      # 构建 + 复制到 .release/，桌面 profile 用的快照
 ```
 
 发布是「先暂存再换名」：整包复制到 `.release/.staging`，校验通过后才切换，

@@ -26,28 +26,25 @@
 
 ## 开发环境
 
-需要 Node.js（当前 LTS）和 npm。
+需要 Node.js（当前 LTS）和 pnpm。
 
 ```bash
-# 根目录和插件包依赖各自独立，两处都要装。
-npm install                                   # 仓库工具（lint、门禁、prettier）
-cd packages/dsh-workspace-split && npm install && cd ../..
-npm run build        # 重建 packages/dsh-workspace-split/client.js
-npm run check        # lint + 重复代码 + 格式 + 测试
-npm run test:e2e     # 浏览器 E2E；需要本机 Chrome/Chromium
+pnpm install         # 仓库工具（lint、门禁、prettier）+ workspace 插件包依赖
+pnpm run build       # 重建 packages/dsh-workspace-split/client.js
+pnpm run check       # 门禁：lint + 重复代码 + 格式 + 测试
+pnpm run test:e2e    # 浏览器 E2E；需要本机 Chrome/Chromium
 ```
 
-根 `package.json` 没有 `workspaces` 字段，插件包自己的 `node_modules`
-（esbuild、katex、mdast 等）不会被根目录的 `npm install` 装上；漏掉包目录那次
-安装，`npm run build`、`npm run check`、`npm run test:e2e` 都会因找不到
-`esbuild` 而失败。
+根目录 `pnpm-workspace.yaml` 包含 `packages/*`，一次 `pnpm install` 会同时安装
+仓库工具与插件包自己的依赖（esbuild、katex、mdast 等）；跳过安装会让
+`pnpm run build`、`pnpm run check`、`pnpm run test:e2e` 因找不到 `esbuild` 而失败。
 
 几个要点：
 
 - `packages/dsh-workspace-split/src/client.js` 是源码；构建产物是包根目录的
-  `packages/dsh-workspace-split/client.js`，由 `npm run build` 生成、不入库——
+  `packages/dsh-workspace-split/client.js`，由 `pnpm run build` 生成、不入库——
   不要手改。
-- `npm run check` 是评审会跑的门禁。报错请修；不要为了让警告消失去调高
+- `pnpm run check` 是评审会跑的门禁。报错请修；不要为了让警告消失去调高
   `gate/` 里的基线。
 - 纯逻辑放在小模块里（`composer-images.js`、`transcript.js`、`zoom.js`、
   `session-state.js` 等），并且有单测。改行为时请补测试。只能在真实 DSH 页面里
@@ -55,18 +52,18 @@ npm run test:e2e     # 浏览器 E2E；需要本机 Chrome/Chromium
 - DSH 契约测试读取本机 DSH 安装：`node test/dsh-contract.test.js`
   （用 `DSH_CONTRACT_ROOT` 指向别的安装）。没装 DSH 时整组跳过。
 - Web 开发用 web profile，直接链接包目录；桌面版链接 `.release/`，只有跑
-  `npm run release` 才会更新。
+  `pnpm run release` 才会更新。
 - 仓库内部结构、门禁基线与发布步骤见 [AGENTS.md](AGENTS.md)。
 
 ## 验证要求
 
 PR 是在声称「这个改动有效」。请用证据支撑这个声称：
 
-- **构建并运行它。** 本地必须通过 `npm install`（根目录和包目录各一次）、
-  `npm run build`、`npm run check`；UI 改动还要通过 `npm run test:e2e`（本机没有
+- **构建并运行它。** 本地必须通过 `pnpm install`、
+  `pnpm run build`、`pnpm run check`；UI 改动还要通过 `pnpm run test:e2e`（本机没有
   Chrome/Chromium 时该组会跳过，请在 PR 里注明）。然后把插件加载进真实的 DSH web
   profile，实际操作你改动的行为。只过语法检查或 pre-commit 钩子不算验证；「未做
-  本地构建」不是可接受的验证说明。纯文档 PR 只需 `npm run check`，无需起 profile。
+  本地构建」不是可接受的验证说明。纯文档 PR 只需 `pnpm run check`，无需起 profile。
 - **写代码前先确认平台 API 存在。** 本插件运行在 DSH 内部，只能使用目标 DSH
   版本实际提供的能力。确认你调用的每个方法、每个选项都真实存在：读平台源码或
   类型定义（DSH 安装目录的 `node_modules/@deepseek-ai/*`，或公开仓库
@@ -86,7 +83,7 @@ PR 是在声称「这个改动有效」。请用证据支撑这个声称：
   （`feat`、`fix`、`refactor`、`docs`、`test`、`chore`、`perf`、`ci`、`build`、
   `style`、`revert`），主题不超过 72 字符。
 - 按 PR 模板填写。有 issue 就用 `Fixes #123` 链接。
-- 满足[验证要求](#验证要求)，贴上 `npm run check` 的输出。UI 改动请附前后截图或
+- 满足[验证要求](#验证要求)，贴上 `pnpm run check` 的输出。UI 改动请附前后截图或
   录屏，并说明怎么验证的。
 - 不要提交产物（`packages/*/client.js`、`.release/`），也不要夹带无关的格式改动。
 - 描述用自己的话，尽量短。大段 AI 生成的说明很难评审，可能被忽略。

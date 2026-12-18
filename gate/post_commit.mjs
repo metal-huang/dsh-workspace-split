@@ -15,4 +15,4 @@ writeFileSync(
   JSON.stringify({ commit: head, at: new Date().toISOString() }, null, 2),
 )
 
-console.log(`\n[gate] committed ${head} — run \`npm run check\` before pushing`)
+console.log(`\n[gate] committed ${head} — run \`pnpm run check\` before pushing`)

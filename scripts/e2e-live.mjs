@@ -9,9 +9,9 @@
 // homes or unlimited (unregistered) instances could still be alive.
 //
 // Usage:
-//   npm run test:e2e:live                 # default slots
-//   npm run test:e2e:live -- --max-parallel 5
-//   DSH_E2E_MAX_PARALLEL=3 npm run test:e2e:live
+//   pnpm run test:e2e:live                 # default slots
+//   pnpm run test:e2e:live -- --max-parallel 5
+//   DSH_E2E_MAX_PARALLEL=3 pnpm run test:e2e:live
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Forward a command to the library's `dsh-isolated-env` CLI.
 // Concurrency slots and temp-home cleanup are the library's job; this only makes
-// them reachable as `npm run e2e:clean` / `npm run e2e:slots` from this repo.
+// them reachable as `pnpm run e2e:clean` / `pnpm run e2e:slots` from this repo.
 //
-// `npm run e2e:clean` is a safe dry-run by default, including when npm consumes
+// `pnpm run e2e:clean` is a safe dry-run by default, including when pnpm consumes
 // a `--dry-run` written without the `--` separator. Only
-// `npm run e2e:clean -- --yes` deletes; `--yes --dry-run` still previews.
+// `pnpm run e2e:clean -- --yes` deletes; `--yes --dry-run` still previews.
 // `--yes` belongs to this project shell and is never forwarded to the library.
 import { spawn } from 'node:child_process'
 import { findIsolatedBin } from './find-isolated-env.mjs'
