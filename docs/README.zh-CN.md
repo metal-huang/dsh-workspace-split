@@ -1,14 +1,14 @@
 # dsh-workspace-split
 
 [![npm](https://img.shields.io/npm/v/@metal-huang/dsh-workspace-split)](https://www.npmjs.com/package/@metal-huang/dsh-workspace-split)
-[![license](https://img.shields.io/npm/l/@metal-huang/dsh-workspace-split)](LICENSE)
+[![license](https://img.shields.io/npm/l/@metal-huang/dsh-workspace-split)](../LICENSE)
 [![DeepSeek Harness](https://img.shields.io/badge/DSH-%E2%89%A50.2.1--rc.2-blue)](https://github.com/deepseek-ai/deepseek-harness)
 
-[English](README.md) · 中文说明
+[English](../README.md) · 中文说明
 
 把多个**正在运行**的 DeepSeek Harness 会话并排放在同一个窗口里，每个格子都能直接输入。用于同时盯多个项目：一屏看完所有会话进展，不用来回切标签。
 
-![分屏视图：两个实时会话并排运行](packages/dsh-workspace-split/assets/split-view.png)
+![分屏视图：两个实时会话并排运行](../packages/dsh-workspace-split/assets/split-view.png)
 
 ## 它能做什么
 
@@ -60,9 +60,9 @@ dsh plugin add "$PWD/packages/dsh-workspace-split"
 ## 技术接入与内部文档
 
 - **公开接口接入**：会话数据走 `ctx.sessions`（`list`、`retain`、事件源），输入走 `session.prompt`；附件、模型/权限、斜杠命令与 `@` 引用走 `ctx.fileUpload`、`ctx.uiSession`、`ctx.remote.session`（`selectModel` / `command`）、`ctx.remote.permissionPresets`、`ctx.remote.fileReferences`、`ctx.remote.sessionReferenceResolver`。审批卡片与主会话共用同一 pending 对象，上下文占用读取主会话 `projected / window` 投影；对话与控件由插件自绘并沿用 DSH 主题变量。
-- **一处有意越界与契约门禁**：因 DSH 暂无公开清除 `completionUnread` 的写入口，「点格子清未读」访问了 `ctx.uiSession` 的 `completionUnread` 与 `publishStatus()`。`test/dsh-contract.test.js` 对照本机 DSH 校验全部依赖符号（含上述两项内部成员，缺失时清未读静默降级而不报错；可用 `DSH_CONTRACT_ROOT` 指定目录）。→ [DSH 能力盘点与越界说明（TECH 13.5）](docs/tech/TECH_DSH现有能力盘点.md)
+- **一处有意越界与契约门禁**：因 DSH 暂无公开清除 `completionUnread` 的写入口，「点格子清未读」访问了 `ctx.uiSession` 的 `completionUnread` 与 `publishStatus()`。`test/dsh-contract.test.js` 对照本机 DSH 校验全部依赖符号（含上述两项内部成员，缺失时清未读静默降级而不报错；可用 `DSH_CONTRACT_ROOT` 指定目录）。→ [DSH 能力盘点与越界说明（TECH 13.5）](./tech/TECH_DSH现有能力盘点.md)
 - **界面语言回退**：优先采用已支持的 Harness 页面语言，其次已支持的浏览器语言，最后回退英文；Harness 语言不受支持时不遮挡可用的浏览器翻译。
-- **设计与实现文档**：[多会话并置 PRD](docs/prd/20261022_PRD_多会话并置.md) · [架构设计](docs/design/20261022_DESIGN_多会话并置.md) · [可拖动分隔条实现](docs/impl/20261106_IMPL_可拖动分隔条.md) · [测试用例](docs/test/TESTCASES.md)
+- **设计与实现文档**：[多会话并置 PRD](./prd/20261022_PRD_多会话并置.md) · [架构设计](./design/20261022_DESIGN_多会话并置.md) · [可拖动分隔条实现](./impl/20261106_IMPL_可拖动分隔条.md) · [测试用例](./test/TESTCASES.md)
 
 ## 开发
 
@@ -73,11 +73,11 @@ pnpm run build        # 重建客户端产物
 pnpm run release      # 发布桌面 profile 用的快照
 ```
 
-`packages/dsh-workspace-split/src/client.js` 是源码；构建产物 `packages/dsh-workspace-split/client.js` 由 `pnpm run build` 生成，**不要手改**也不入库。仓库规则见 [AGENTS.md](AGENTS.md)。
+`packages/dsh-workspace-split/src/client.js` 是源码；构建产物 `packages/dsh-workspace-split/client.js` 由 `pnpm run build` 生成，**不要手改**也不入库。仓库规则见 [AGENTS.md](../AGENTS.md)。
 
 ## 贡献
 
-欢迎修 bug 和改文档。新功能、行为变更、改默认值、新增依赖、提高最低 DSH 版本请先开 issue——完整规则见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)。
+欢迎修 bug 和改文档。新功能、行为变更、改默认值、新增依赖、提高最低 DSH 版本请先开 issue——完整规则见 [CONTRIBUTING.zh-CN.md](../CONTRIBUTING.zh-CN.md)。
 
 ## 许可证
 

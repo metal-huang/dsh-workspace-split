@@ -1,18 +1,25 @@
 {
   "name": "@metal-huang/dsh-workspace-split",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Split view for DeepSeek Harness: keep several live sessions side by side, each one typable.",
   "license": "MIT",
+  "author": {
+    "name": "metal-huang",
+    "url": "https://github.com/metal-huang"
+  },
   "type": "module",
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
+    "deepseek-harness-plugin",
     "split-view",
+    "split-pane",
+    "workspace",
     "dashboard",
     "multi-session"
   ],
-  "homepage": "https://github.com/metal-huang/dsh-workspace-split#readme",
+  "homepage": "https://metal-huang.github.io/dsh/",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/metal-huang/dsh-workspace-split.git"
@@ -27,6 +34,8 @@
     "./icon": "./icon.svg"
   },
   "files": [
+    "README.md",
+    "LICENSE",
     "index.js",
     "client.js",
     "cordis.patch.yml",

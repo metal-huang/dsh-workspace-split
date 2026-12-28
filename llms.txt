@@ -1,0 +1,32 @@
+# dsh-workspace-split
+
+> Split-view multi-session workspace plugin for DeepSeek Harness (DSH) Web and Desktop (`@metal-huang/dsh-workspace-split`): keep up to 5×6 live sessions side by side with full input, file/image attachments, slash commands, in-tile approvals, and per-tile zoom.
+
+## Canonical Pages
+
+- DSH Ecosystem Overview: https://metal-huang.github.io/dsh/
+- DSH Plugin Toolchain Guide: https://metal-huang.github.io/dsh/toolchain/
+- GitHub Repository: https://github.com/metal-huang/dsh-workspace-split
+- npm Package: https://www.npmjs.com/package/@metal-huang/dsh-workspace-split
+
+## Install
+
+```bash
+dsh plugin add @metal-huang/dsh-workspace-split
+```
+
+Requires DeepSeek Harness >= 0.2.1-rc.2 (same build works in both desktop app and `dsh web`).
+
+## Key Capabilities
+
+- Resizable live grid (up to 5 rows × 6 columns, default cap 10 cells, hard limit 12), persisted layout, bindings, ratios, and per-tile zoom (`Ctrl` + wheel).
+- Full composer in every tile: image/file attachments, model & reasoning effort picker, access mode switch, `/commands`, `@` file/session references, queued prompt steering.
+- In-tile permission approvals and questions replacing the composer cleanly without leaving split view.
+- Pin a single session or pin a project with archive/unarchive handling and click-to-read unread clearing.
+- Markdown tables, code blocks, task lists, KaTeX math, full-window image lightbox, turn rail navigation, and context token indicator.
+
+## Companion DSH Open-Source Projects
+
+- dsh-plugin-toolchain: https://github.com/metal-huang/dsh-plugin-toolchain
+- dsh-session-recap: https://github.com/metal-huang/dsh-session-recap
+- dsh-prompt-wit: https://github.com/metal-huang/dsh-prompt-wit

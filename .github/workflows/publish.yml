@@ -164,7 +164,7 @@ jobs:
       # consecutive builds agreeing byte for byte.
       - name: Verify
         if: steps.version.outputs.release == 'true'
-        run: pnpm run check
+        run: pnpm run check && pnpm run check:pack
 
       # Create the tag only after the release commit passes its gate. Tags made
       # with GITHUB_TOKEN do not start another workflow, so this job publishes
