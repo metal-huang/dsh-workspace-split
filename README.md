@@ -4,9 +4,9 @@
 [![license](https://img.shields.io/npm/l/@metal-huang/dsh-workspace-split)](LICENSE)
 [![DeepSeek Harness](https://img.shields.io/badge/DSH-%E2%89%A50.2.1--rc.2-blue)](https://github.com/deepseek-ai/deepseek-harness)
 
-English · [中文说明](README.zh-CN.md)
+English · [中文说明](docs/README.zh-CN.md)
 
-Keep several **live** DeepSeek Harness sessions side by side in one window, with full input in every tile. Built for supervising multiple projects at once without clicking through tabs.
+Keep several **live** DeepSeek Harness sessions side by side in one window, with full input in every tile. Built for supervising multiple projects at once without clicking through tabs. Part of the [DeepSeek Harness Open-Source Ecosystem](https://metal-huang.github.io/dsh/) and tested with [dsh-plugin-toolchain](https://metal-huang.github.io/dsh/toolchain/).
 
 ![Split view showing two live sessions side by side](packages/dsh-workspace-split/assets/split-view.png)
 
@@ -56,6 +56,17 @@ dsh plugin add "$PWD/packages/dsh-workspace-split"
 | Raise the cell limit | Settings → General → Split grid |
 
 The cap defaults to 10 cells for the whole screen (12 hard limit per window, both configurable). Six cells fit comfortably; opening past six asks for confirmation.
+
+## FAQ
+
+- **Does it work in both the DSH Desktop app and `dsh web`?**
+  Yes. The exact same plugin build works in both desktop and web profiles (DSH >= 0.2.1-rc.2).
+- **Can I send prompts, attach files, and approve tool calls inside every tile?**
+  Yes. Every tile includes a full composer (image/file attachments, model/reasoning/access selectors, `/commands`, `@` references, queued steering) and renders in-tile approval/question cards directly over the composer.
+- **Does split view alter or fork my underlying DSH sessions?**
+  No. Tiles subscribe directly to live sessions via `ctx.sessions` and send input through `session.prompt`. Closing split view leaves all sessions untouched.
+- **What happens if a future DSH update removes the private `completionUnread` member?**
+  Clearing the sidebar unread badge degrades safely without throwing, and `test/dsh-contract.test.js` catches host contract changes early.
 
 ## Technical Integration & Docs
 
