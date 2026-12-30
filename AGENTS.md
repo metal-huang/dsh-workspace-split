@@ -4,13 +4,13 @@ Rules for AI coding agents working in this repository. Humans are welcome to rea
 it too: nothing here is agent-specific except the tone.
 
 产品与设计文档的阅读顺序见 [CLAUDE.md](CLAUDE.md)，用户文档见
-[README](README.md) / [README 中文](README.zh-CN.md)。
+[README](README.md) / [README 中文](docs/README.zh-CN.md)。
 
 ## 仓库长什么样
 
 ```text
 packages/dsh-workspace-split/
-├── index.js          # Host 半侧（手写）：持久化，走 ctx.storageDomain
+├── index.js          # Host 半侧（手写）：no-op 入口（布局持久化在浏览器 localStorage）
 ├── src/
 │   ├── client.js     # 客户端源码（手写）：布局、格子、渲染、输入框
 │   ├── composer-images.js # 图片入队与 prompt parts 的纯函数（有测试）

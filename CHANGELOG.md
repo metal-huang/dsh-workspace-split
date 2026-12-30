@@ -1,5 +1,81 @@
 # Changelog / 变更日志
 
+## 0.2.1 — 2026-12-28
+
+### English
+
+#### Changed
+
+- **npm package surface and documentation polish.** Packaged a dedicated English `README.md` and `LICENSE` inside `packages/dsh-workspace-split/`, moved the Chinese guide to `docs/README.zh-CN.md`, added `SECURITY.md`, `llms.txt`, and a pre-publish `scripts/check-pack.mjs` verification gate. (#50)
+
+### 中文
+
+#### 变更
+
+- **完善 npm 包面与项目文档。** 在 `packages/dsh-workspace-split/` 内置独立英文 `README.md` 与 `LICENSE`，将中文说明移至 `docs/README.zh-CN.md`，新增 `SECURITY.md`、`llms.txt` 与发布前包面检查 `scripts/check-pack.mjs`。 (#50)
+
+## 0.2.0 — 2026-12-19
+
+### English
+
+#### Added
+
+- **Review mode for pending sessions.** Added a review queue workflow and per-cell draft cache so pending sessions can be stepped through cleanly inside the split view. (#48)
+- **Cell draft persistence and main-composer bridging.** Persisted unsent drafts per cell and mirrored drafts across split tiles and the main composer. (#47)
+- **Visual assets.** Added PNG icon, live split-view screenshots, and screenshots manifest. (#45)
+
+#### Changed
+
+- **Streamlined documentation and pnpm workspace migration.** Trimmed top-level READMEs with links to internal docs (#46) and migrated repository lockfiles/CI from npm to `pnpm` workspace. (#49)
+
+### 中文
+
+#### 新增
+
+- **待处理会话审查模式。** 新增待处理会话审查队列与分格草稿缓存，可在分屏视图中依次处理待回复会话。 (#48)
+- **格子草稿持久化与主输入框桥接。** 持久化每格未发送草稿，并在分屏格子与主输入框之间同步草稿内容。 (#47)
+- **视觉资产。** 新增 PNG 图标、实景分屏截图及截图清单。 (#45)
+
+#### 变更
+
+- **精简文档并迁移至 pnpm workspace。** 精简顶层 README 并链接内部文档 (#46)，同时将仓库锁文件与 CI 从 npm 迁移至 `pnpm` workspace。 (#49)
+
+## 0.1.18 — 2026-11-28
+
+### English
+
+#### Added
+
+- **Auto-open split view on grid selection.** Choosing a grid layout from the grid picker now opens split view directly. (#40)
+
+#### Changed
+
+- **E2E isolation tooling update.** Upgraded `dsh-plugin-e2e` isolation tooling to `0.2.10`. (#43, #44)
+
+### 中文
+
+#### 新增
+
+- **选定网格样式后直接打开分屏。** 在网格选择器中选定布局后自动进入分屏视图。 (#40)
+
+#### 变更
+
+- **升级 E2E 隔离工具链。** 将 `dsh-plugin-e2e` 隔离工具升级至 `0.2.10`。 (#43, #44)
+
+## 0.1.17 — 2026-11-27
+
+### English
+
+#### Fixed
+
+- **DSH 0.2.3 compatibility for pending interactions and status.** Read the new inject-gated `uiSession.sessionStatus` service on DSH 0.2.3+, let unread clearing degrade safely to a no-op when private members are absent, and added live browser E2E (`e2e/split-live.spec.mjs`) and isolated-env wrappers. (#41, #42)
+
+### 中文
+
+#### 修复
+
+- **适配 DSH 0.2.3 的待处理交互与状态服务。** 接入 DSH 0.2.3+ 拆分出的 `uiSession.sessionStatus` 服务，私有未读写入成员移除后清未读安全降级为无操作，并补充真实浏览器 E2E（`e2e/split-live.spec.mjs`）与隔离环境脚本。 (#41, #42)
+
 ## 0.1.16 — 2026-11-18
 
 ### English

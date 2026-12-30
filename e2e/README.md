@@ -15,7 +15,7 @@ rendering with no page error.
 ## Prerequisites (one-time, this machine)
 
 - `dsh-plugin-e2e` linked into `./node_modules/dsh-plugin-e2e` (its own deps resolve
-  from the dsh-devtools checkout's `node_modules`).
+  from the `dsh-plugin-toolchain` checkout's `node_modules`).
 - System Edge (the config uses `channel: 'msedge'`; no browser download).
 
 ## Run
