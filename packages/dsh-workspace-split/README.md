@@ -15,8 +15,8 @@ Keep several **live** DeepSeek Harness (DSH) sessions side by side in one window
 - **Resizable live grid**: arrange up to 5 rows × 6 columns of running sessions. Drag gutters to resize (double-click restores even split; columns stop at 18 characters wide, rows at header + 4 lines). Text scales automatically with tile width and can be overridden per tile via `Ctrl` + wheel (headers follow auto-density only so titles stay aligned). Grid, bindings, ratios, and per-tile zoom persist across reloads.
 - **Full composer in every tile**: paste, drop, or pick PNG / JPEG / WebP / GIF images or attach arbitrary files via `+`; pick model, reasoning effort, and access mode (full access prompts the same risk confirmation); run `/commands` and `@` file/session references; empty drafts turn Send into Stop; queued prompts appear above the composer with Steer and Remove.
 - **In-tile approvals and questions**: pending permission requests or questions replace the composer with a compact card so you can respond in place.
-- **Pin a session or a project, with archive release**: bind a tile to a single session or pin a project to switch among its sessions; free tile pickers display project badges and filter by title/project with ↑↓ + Enter, or accept sidebar drag-and-drop. Archiving a session clears a session tile (or clears only the session on a project tile while keeping project scope), and unarchiving brings it back.
-- **Live status and click-to-read**: each header shows a running status dot and colored project badge; clicking a finished tile clears the sidebar's unread completion dot without returning to Chat.
+- **Pin a session or a project, with archive release**: bind a tile to a single session or pin a project to switch among its sessions; free tile pickers display project badges and filter by title/project with ↑↓ + Enter, or accept sidebar drag-and-drop. Archiving a session clears a session tile (or clears only the session on a project tile while keeping project scope), and unarchiving makes it available to pick again.
+- **Live status and click-to-read**: each header shows a running status dot and colored project badge. On DSH `0.2.1-rc.2`–`0.2.2.x`, clicking a finished tile clears the sidebar's unread completion dot without returning to Chat; on DSH `0.2.3+`, where the host removed the private unread writer, clearing degrades safely to a no-op (open the session in the main view to clear the badge).
 - **Rich rendering and process navigation**: Markdown tables, code blocks, task lists, and KaTeX math; clicking any transcript image opens a full-window lightbox unaffected by tile zoom/clipping (click or Esc to close); reasoning and tool calls fold per turn with elapsed time, live running indicators, provider errors, and expandable arguments/outputs; right-edge turn rail jumps across history, and footer shows context token usage.
 
 ## Requirements
@@ -25,11 +25,15 @@ Keep several **live** DeepSeek Harness (DSH) sessions side by side in one window
 
 ## Install
 
+For `dsh web` (the `web` profile):
+
 ```bash
-dsh plugin add @metal-huang/dsh-workspace-split
+dsh plugin --profile web add @metal-huang/dsh-workspace-split
 ```
 
-Restart the app (or reload the web page). The toggle appears at the bottom of the sidebar, next to your account.
+Restart `dsh web` (or reload the web page). The toggle appears at the bottom of the sidebar, next to your account.
+
+For **DeepSeek Harness Desktop**, install or enable `@metal-huang/dsh-workspace-split` from the Desktop app's built-in plugin manager (the external `dsh plugin` CLI refuses to modify the Electron-managed `desktop` profile).
 
 ## Use
 
@@ -42,18 +46,18 @@ Restart the app (or reload the web page). The toggle appears at the bottom of th
 | Resize text in one tile | `Ctrl` + wheel over that tile |
 | Raise the cell limit | Settings → General → Split grid |
 
-The cap defaults to 10 cells for the whole screen (12 hard limit per window, both configurable). Six cells fit comfortably; opening past six asks for confirmation.
+The whole-screen cap defaults to 10 cells and can be raised up to 30 cells (5×6) in **Settings → General → Split grid**; the confirmation threshold defaults to 6 cells and is also configurable (opening a full 5×6 grid requires raising the cap to 30 first).
 
 ## FAQ
 
 - **Does it work in both the DSH Desktop app and `dsh web`?**
-  Yes. The exact same plugin package works in both desktop and web profiles (DSH >= 0.2.1-rc.2).
+  Yes. The exact same plugin package works in both desktop and web profiles (DSH >= 0.2.1-rc.2). Use `dsh plugin --profile web add @metal-huang/dsh-workspace-split` for `dsh web`, and install/enable it via the built-in plugin manager in the Desktop app.
 - **Can I send prompts, attach files, and approve tool calls inside every tile?**
   Yes. Every tile includes a full composer (attachments, model/reasoning/access selectors, `/commands`, `@` references, queued steering) and renders in-tile permission/question cards directly over the composer.
 - **Does split view alter or fork my underlying DSH sessions?**
   No. Tiles subscribe directly to live sessions via `ctx.sessions` and send input through `session.prompt`. Closing split view leaves all sessions untouched.
-- **What happens if a future DSH update removes the private `completionUnread` member?**
-  Clearing the sidebar unread badge degrades safely without throwing; `test/dsh-contract.test.js` guards every host contract.
+- **How does clearing the sidebar unread badge behave on DSH 0.2.3+?**
+  DSH `0.2.3` removed the private `completionUnread` and `publishStatus()` members on `ctx.uiSession`. Click-to-read clears the badge on DSH `0.2.1-rc.2`–`0.2.2.x` and degrades safely to a no-op without throwing on `0.2.3+` (open the session in the main view to clear the badge). [test/dsh-contract.test.js](https://github.com/metal-huang/dsh-workspace-split/blob/main/test/dsh-contract.test.js) in the source repository guards host contracts when a local DSH install is available (it skips automatically when DSH is not installed; set `DSH_CONTRACT_ROOT` to target a specific install).
 
 ## Documentation & Source
 

@@ -11,18 +11,22 @@
 
 ## Install
 
+For `dsh web` (`web` profile):
+
 ```bash
-dsh plugin add @metal-huang/dsh-workspace-split
+dsh plugin --profile web add @metal-huang/dsh-workspace-split
 ```
+
+For DeepSeek Harness Desktop, install/enable `@metal-huang/dsh-workspace-split` via the Desktop app's built-in plugin manager (external `dsh plugin` CLI refuses to modify the Electron-managed `desktop` profile).
 
 Requires DeepSeek Harness >= 0.2.1-rc.2 (same build works in both desktop app and `dsh web`).
 
 ## Key Capabilities
 
-- Resizable live grid (up to 5 rows × 6 columns, default cap 10 cells, hard limit 12), persisted layout, bindings, ratios, and per-tile zoom (`Ctrl` + wheel).
+- Resizable live grid (picker up to 5 rows × 6 columns; default cap 10 cells, configurable up to 30 in Settings → General → Split grid; confirmation threshold defaults to 6, also configurable), persisted layout, bindings, ratios, and per-tile zoom (`Ctrl` + wheel).
 - Full composer in every tile: image/file attachments, model & reasoning effort picker, access mode switch, `/commands`, `@` file/session references, queued prompt steering.
 - In-tile permission approvals and questions replacing the composer cleanly without leaving split view.
-- Pin a single session or pin a project with archive/unarchive handling and click-to-read unread clearing.
+- Pin a single session or pin a project with archive/unarchive handling (unarchiving makes it available to pick again) and click-to-read unread clearing (active on DSH `0.2.1-rc.2`–`0.2.2.x`; safely degrades to a no-op on `0.2.3+` after the host removed private unread writers).
 - Markdown tables, code blocks, task lists, KaTeX math, full-window image lightbox, turn rail navigation, and context token indicator.
 
 ## Companion DSH Open-Source Projects
