@@ -220,7 +220,20 @@ describe('split-cell wiring', () => {
   })
 
   it('guards both updateGeometry and refitGeometry against review-mode layout mutation', () => {
-    assert.equal(occurrences(source, 'if (!canMutateLayout(getMode())) return'), 2)
+    const layoutStore = normalize(
+      readFileSync(
+        join(
+          import.meta.dirname,
+          '..',
+          'packages',
+          'dsh-workspace-split',
+          'src',
+          'layout-store.js',
+        ),
+        'utf8',
+      ),
+    )
+    assert.equal(occurrences(layoutStore, 'if (!canMutateLayout(getMode())) return'), 2)
   })
 
   it('goes red when the wiring is reverted', () => {

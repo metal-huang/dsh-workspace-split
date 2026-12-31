@@ -24,6 +24,20 @@ const { useState, useEffect, useLayoutEffect, useCallback, useMemo, useSyncExter
 // overwritten by HMR/re-activation while cells from the old tree remain mounted.
 const SessionStatusContext = React.createContext(null)
 
+// One runtime per plugin activation, owning layout/mode/limits stores, the
+// serialized session open queue, draft caches, and per-tile creation drafts.
+const PluginRuntimeContext = React.createContext(null)
+
+let fallbackRuntime = null
+function usePluginRuntime() {
+  const runtime = React.useContext(PluginRuntimeContext)
+  if (runtime !== null) return runtime
+  if (fallbackRuntime === null) {
+    fallbackRuntime = createPluginRuntime({ storage: browserStorage() })
+  }
+  return fallbackRuntime
+}
+
 // ---------- i18n ----------
 import { detectLanguage, t } from './i18n.js'
 
@@ -65,14 +79,7 @@ import {
   slotKeyOf,
   touch as touchReview,
 } from './review-queue.js'
-import {
-  createSessionDraftCache,
-  partitionDraftFiles,
-  sameArrayItems,
-  syncReadyFiles,
-} from './cell-draft-cache.js'
-
-const sessionDraftCache = createSessionDraftCache()
+import { partitionDraftFiles, sameArrayItems, syncReadyFiles } from './cell-draft-cache.js'
 
 // ---------- composer seats ----------
 import { ModelControl, PermissionControl } from './composer-controls-ui.js'
@@ -88,18 +95,32 @@ import {
 } from './transcript.js'
 import { processSummary, reasoningPreview } from './process-group.js'
 
-// ---------- composer image intake ----------
+// ---------- composer image intake & draft helpers ----------
 import {
   IMAGE_INTAKE_LIMITS,
   IMAGE_MEDIA_TYPES,
   buildPromptParts,
   bytesToBase64,
-  dataUrlPayload,
-  filePart,
   imagePart,
   intakeImages,
   isImageFile,
 } from './composer-images.js'
+import {
+  DRAFT_SAVE_DEBOUNCE_MS,
+  FILE_INTAKE_MAX,
+  abortDraftControllers,
+  fileMetaText,
+  formatFileSize,
+  hasFilePayload,
+  imageRejectText,
+  insertAtCaret,
+  readFileBase64,
+  readyFileParts,
+  releaseDraftImage,
+  remoteFailureText,
+  thrownText,
+  toReadyDraftEntry,
+} from './composer-draft.js'
 
 // ---------- sidebar control placement ----------
 import { SIDEBAR_STYLES, accountRowOf, alignToAccountRow } from './layout.js'
@@ -108,9 +129,7 @@ import { SIDEBAR_STYLES, accountRowOf, alignToAccountRow } from './layout.js'
 import { projectBadgeStyle, projectColor, projectIndex, projectNameFrom } from './project.js'
 import { pickerRowOf } from './picker.js'
 import { SessionPicker } from './picker-ui.js'
-import { CellDrafts, clearedCell, newChatTarget } from './new-chat.js'
-
-const cellDrafts = new CellDrafts(localStorage)
+import { clearedCell, newChatTarget } from './new-chat.js'
 
 // ---------- archived sessions ----------
 import {
@@ -129,17 +148,7 @@ import { nativeSyncTarget } from './native-context.js'
 import { acknowledgeUnread } from './unread.js'
 
 // ---------- per-Session draft persistence + main-draft mirror ----------
-import {
-  browserStorage,
-  captureDraftRevision,
-  clearDraftIfRevision,
-  notifyDraft,
-  pruneDraftSync,
-  readLiveDraft,
-  resetDraftSync,
-  saveDraftIfCurrent,
-  subscribeDraft,
-} from './draft-store.js'
+import { browserStorage } from './draft-store.js'
 import {
   cellContainsMain,
   mirrorAction,
@@ -148,19 +157,15 @@ import {
   pushOutcomeMessageKey,
 } from './mirror.js'
 
-// ---------- limits ----------
-// One screen holds ten cells at most by default. Six fit comfortably; each
-// extra tile retains another live Session, so seven to ten ask for a
-// confirmation first, and going past ten requires raising the limit in
-// Settings (General → Split grid). DSH does not hand plugin config to the
-// browser half, so the limit lives in localStorage instead of cordis.patch.yml.
-const DEFAULT_MAX_CELLS = 10
-const DEFAULT_CONFIRM_CELLS = 6
-/** Largest row count the picker offers. */
-const PICKER_MAX_ROWS = 5
-/** Largest column count the picker offers. */
-const PICKER_MAX_COLS = 6
-const LIMIT_MAX = PICKER_MAX_ROWS * PICKER_MAX_COLS
+// ---------- layout/mode/limits store & per-instance plugin runtime ----------
+import {
+  LIMIT_MAX,
+  PICKER_MAX_COLS,
+  PICKER_MAX_ROWS,
+  isModeToggleKey,
+  normalizeCell,
+} from './layout-store.js'
+import { createPluginRuntime, installRefCountedStyles } from './plugin-runtime.js'
 
 /**
  * Scales one cell's contents so a narrow tile keeps its information density.
@@ -234,239 +239,6 @@ function CellZoom(props) {
       children,
     ),
   )
-}
-
-/** Bound for one retained Session's initial history open (see CellView). */
-const OPEN_TIMEOUT_MS = 15000
-
-// Opening several histories at once leaves some retains unsettled, so cells
-// queue: one open in flight, the rest waiting their turn.
-let openChain = Promise.resolve()
-function enqueueOpen(task) {
-  const run = openChain.then(task, task)
-  openChain = run.catch(() => {})
-  return run
-}
-
-// ---------- localStorage persistence ----------
-const LS_KEY = 'dsws-layout'
-function loadLayout() {
-  try {
-    const raw = localStorage.getItem(LS_KEY)
-    return raw ? JSON.parse(raw) : null
-  } catch {
-    return null
-  }
-}
-function saveLayout(next) {
-  try {
-    localStorage.setItem(LS_KEY, JSON.stringify(next))
-  } catch {}
-}
-
-/** Coerce a persisted span to a positive integer, falling back when invalid. */
-function toSpan(value, fallback) {
-  const n = Number(value)
-  return Number.isInteger(n) && n >= 1 ? n : fallback
-}
-
-/** Read geometry from a saved layout, migrating the old square `gridSize` shape. */
-function savedGeometry(saved) {
-  if (Number.isInteger(saved?.rows) && Number.isInteger(saved?.cols)) {
-    return { rows: toSpan(saved.rows, 2), cols: toSpan(saved.cols, 2) }
-  }
-  const n = Math.min(toSpan(saved?.gridSize, 2), PICKER_MAX_COLS)
-  return { rows: n, cols: n }
-}
-
-/** Shrink a geometry until rows × cols fits `maxCells`, staying as square as possible. */
-function fitGeometry(rows, cols, maxCells) {
-  let r = Math.min(toSpan(rows, 1), PICKER_MAX_ROWS)
-  let c = Math.min(toSpan(cols, 1), PICKER_MAX_COLS)
-  while (r * c > maxCells) {
-    if (r >= c && r > 1) r -= 1
-    else if (c > 1) c -= 1
-    else break
-  }
-  return { rows: r, cols: c }
-}
-
-/** Coerce a limit to a positive integer, capped to the picker's range. */
-function clampLimit(value, fallback) {
-  const n = Number(value)
-  if (!Number.isInteger(n) || n < 1) return fallback
-  return Math.min(n, LIMIT_MAX)
-}
-
-/** Normalize one { maxCells, confirmOverCells } pair; confirm never exceeds max. */
-function normalizeLimits(value) {
-  const maxCells = clampLimit(value?.maxCells, DEFAULT_MAX_CELLS)
-  return {
-    maxCells,
-    confirmOverCells: Math.min(
-      clampLimit(value?.confirmOverCells, DEFAULT_CONFIRM_CELLS),
-      maxCells,
-    ),
-  }
-}
-
-const LIMITS_KEY = 'dsws-limits'
-function loadLimits() {
-  try {
-    const raw = localStorage.getItem(LIMITS_KEY)
-    return normalizeLimits(raw ? JSON.parse(raw) : null)
-  } catch {
-    return normalizeLimits(null)
-  }
-}
-
-// The split panel, the picker and the Settings row all read this one snapshot,
-// so raising the cap in Settings takes effect without a reload.
-let limitsSnapshot = loadLimits()
-const limitListeners = new Set()
-
-function subscribeLimits(listener) {
-  limitListeners.add(listener)
-  return () => limitListeners.delete(listener)
-}
-function getLimits() {
-  return limitsSnapshot
-}
-
-// Geometry lives above the panel: the sidebar control owns the picker and is
-// always mounted, while the panel only exists while the split view is open.
-let geometrySnapshot = null
-const geometryListeners = new Set()
-
-/** Read the shared geometry, fitting it to the current cap on first use. */
-function getGeometry() {
-  if (geometrySnapshot === null) {
-    const start = savedGeometry(loadLayout())
-    geometrySnapshot = canMutateLayout(getMode())
-      ? fitGeometry(start.rows, start.cols, limitsSnapshot.maxCells)
-      : start
-  }
-  return geometrySnapshot
-}
-
-function subscribeGeometry(listener) {
-  geometryListeners.add(listener)
-  return () => geometryListeners.delete(listener)
-}
-
-/**
- * Apply a new grid geometry everywhere it is read.
- * @param nextRows - requested row count.
- * @param nextCols - requested column count.
- */
-function updateGeometry(nextRows, nextCols) {
-  // Review mode locks the saved display layout; reject geometry writes here as
-  // well as at the picker UI so no caller can reshape or persist while locked.
-  if (!canMutateLayout(getMode())) return
-  const next = fitGeometry(nextRows, nextCols, limitsSnapshot.maxCells)
-  const prev = getGeometry()
-  if (next.rows === prev.rows && next.cols === prev.cols) return
-  geometrySnapshot = next
-  // Persist immediately: the picker works with the split view closed, where the
-  // panel's own persistence effect is not mounted.
-  const saved = loadLayout() ?? {}
-  saveLayout({ ...saved, rows: next.rows, cols: next.cols })
-  for (const listener of geometryListeners) listener()
-}
-
-/** Refit the shared geometry after the cap moves. */
-function refitGeometry() {
-  // Review mode freezes the display layout: lowering maxCells in Settings while
-  // reviewing must not shrink or overwrite the locked grid; exiting review mode
-  // calls refitGeometry() so any lower cap settles cleanly then.
-  if (!canMutateLayout(getMode())) return
-  const prev = getGeometry()
-  const fitted = fitGeometry(prev.rows, prev.cols, limitsSnapshot.maxCells)
-  if (fitted.rows === prev.rows && fitted.cols === prev.cols) return
-  geometrySnapshot = fitted
-  for (const listener of geometryListeners) listener()
-}
-
-function updateLimits(patch) {
-  limitsSnapshot = normalizeLimits({ ...limitsSnapshot, ...patch })
-  try {
-    localStorage.setItem(LIMITS_KEY, JSON.stringify(limitsSnapshot))
-  } catch {}
-  refitGeometry()
-  for (const listener of limitListeners) listener()
-}
-
-// Display vs review mode lives above the panel like geometry does: the sidebar
-// control owns the toggle while the split panel only exists when open. It is
-// persisted in the layout blob so a reload keeps the reader's choice, but the
-// review occupancy itself is derived at render time and never saved.
-let modeSnapshot = null
-const modeListeners = new Set()
-
-/** Read the persisted mode, defaulting to display for older layouts. */
-function getMode() {
-  if (modeSnapshot === null) {
-    modeSnapshot = loadLayout()?.mode === 'review' ? 'review' : 'display'
-  }
-  return modeSnapshot
-}
-
-function subscribeMode(listener) {
-  modeListeners.add(listener)
-  return () => modeListeners.delete(listener)
-}
-
-/**
- * Switch mode everywhere it is read.
- * @param next - `'display'` or `'review'`; anything else falls back to display.
- */
-function updateMode(next) {
-  const normalized = next === 'review' ? 'review' : 'display'
-  if (normalized === getMode()) return
-  modeSnapshot = normalized
-  const saved = loadLayout() ?? {}
-  if (normalized === 'display') {
-    // Re-apply any maxCells cap lowered during review mode once unlocked.
-    refitGeometry()
-    const geo = getGeometry()
-    saveLayout({ ...saved, rows: geo.rows, cols: geo.cols, mode: normalized })
-  } else {
-    saveLayout({ ...saved, mode: normalized })
-  }
-  for (const listener of modeListeners) listener()
-}
-
-/** Whether a keydown is the panel-scoped Ctrl+Shift+M mode toggle. */
-function isModeToggleKey(event) {
-  if (event.defaultPrevented) return false
-  if (event.repeat) return false
-  if (event.isComposing) return false
-  if (!event.ctrlKey) return false
-  if (!event.shiftKey) return false
-  if (event.altKey) return false
-  if (event.metaKey) return false
-  if (event.key === 'M') return true
-  return event.key === 'm'
-}
-
-/**
- * One cell holds either a pinned Session or a Workspace scope that still shows
- * exactly one Session. Client shapes:
- * `{ t: 'session', id }` and `{ t: 'workspace', ws, id }`.
- * Layouts saved before workspace scoping stored a bare Session id, so plain
- * strings normalize to the Session shape.
- * @param value - stored cell value.
- * @returns the normalized cell, or null for an empty cell.
- */
-function normalizeCell(value) {
-  if (value === null || value === undefined) return null
-  if (typeof value === 'string') return { t: 'session', id: value }
-  if (typeof value !== 'object') return null
-  if (value.t === 'session' && typeof value.id === 'string') return { t: 'session', id: value.id }
-  if (value.t === 'workspace' && typeof value.ws === 'string') {
-    return { t: 'workspace', ws: value.ws, id: typeof value.id === 'string' ? value.id : null }
-  }
-  return null
 }
 
 // ---------- Markdown ----------
@@ -1332,7 +1104,6 @@ function SplitIcon(props) {
   )
 }
 
-const SPLIT_STYLE_ID = 'dsws-split-styles'
 /** Running-row animation, kept beside the placement rules for the same stylesheet. */
 const TRANSCRIPT_STYLES = `
 @keyframes dsws-pulse{0%,100%{opacity:.3}50%{opacity:1}}
@@ -1413,13 +1184,8 @@ const MODE_STYLES = `
  * @returns disposer removing the stylesheet.
  */
 function installSplitStyles() {
-  const existing = document.getElementById(SPLIT_STYLE_ID)
-  if (existing !== null) return () => {}
-  const style = document.createElement('style')
-  style.id = SPLIT_STYLE_ID
-  style.textContent = `${SIDEBAR_STYLES}\n${TRANSCRIPT_STYLES}\n${PANEL_CORNER_STYLES}\n${GUTTER_STYLES}\n${MODE_STYLES}`
-  document.head.append(style)
-  return () => style.remove()
+  const css = `${SIDEBAR_STYLES}\n${TRANSCRIPT_STYLES}\n${PANEL_CORNER_STYLES}\n${GUTTER_STYLES}\n${MODE_STYLES}`
+  return installRefCountedStyles(typeof document !== 'undefined' ? document : null, css)
 }
 
 /**
@@ -1492,6 +1258,7 @@ function useAccountRowAlignment(ref) {
  * closed (the mode is only visible there); choosing display leaves it as is.
  */
 function ModeSwitch() {
+  const { subscribeMode, getMode, updateMode } = usePluginRuntime().layout
   const mode = useSyncExternalStore(subscribeMode, getMode)
   const choose = (next, open) => {
     updateMode(next)
@@ -1564,6 +1331,8 @@ function ReviewBanner() {
  */
 function SidebarSplitControl(props) {
   const { maxCells, confirmCells } = props
+  const { subscribeGeometry, getGeometry, updateGeometry, subscribeMode, getMode } =
+    usePluginRuntime().layout
   const geometry = useSyncExternalStore(subscribeGeometry, getGeometry)
   const mode = useSyncExternalStore(subscribeMode, getMode)
   const locked = mode === 'review'
@@ -1921,136 +1690,6 @@ const composerControlsStyle = {
 }
 
 /**
- * Read one image File as canonical base64 (no `data:` prefix).
- *
- * FileReader's data URL is the browser's native encoder; decoding the bytes by
- * hand would put a large image's byte loop on the main thread.
- * @param file - browser File.
- * @returns base64 payload for the prompt part.
- */
-function readFileBase64(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      try {
-        resolve(dataUrlPayload(reader.result))
-      } catch (failure) {
-        reject(failure)
-      }
-    }
-    reader.onerror = () => reject(reader.error ?? new Error('image read failed'))
-    reader.readAsDataURL(file)
-  })
-}
-
-/**
- * One readable line for a RemoteFailure.
- *
- * The RPC answers `{ ok: false, error: { code, message } }`; the old code
- * swallowed that result entirely, so a refused prompt looked like a sent one.
- * Both halves are shown: the code is what a reader can quote in a bug report,
- * the message is what says why.
- * @param error - RemoteFailure, or undefined.
- * @returns `code: message`, whichever halves exist.
- */
-function remoteFailureText(error) {
-  if (error === undefined || error === null) return ''
-  if (typeof error === 'string') return error
-  const code = error.code === undefined ? '' : String(error.code)
-  const message = error.message === undefined ? '' : String(error.message)
-  if (code === '' && message === '') return String(error)
-  return message === '' ? code : `${code === '' ? '' : `${code}: `}${message}`
-}
-
-/** Message of a thrown value, for a composer error line. */
-function thrownText(failure) {
-  return failure instanceof Error ? failure.message : String(failure)
-}
-
-/** Running id for draft images; React keys only need stability within a draft. */
-let draftImageSeq = 0
-
-/**
- * Draft entry for one accepted file.
- *
- * The preview URL is created once, when the file joins the draft: a `blob:` URL
- * stays alive until revoked, so its owner must be the entry that gets removed
- * (or the unmount cleanup) rather than a render function that runs again.
- * @param file - browser File.
- * @returns draft image record.
- */
-function draftImageOf(file) {
-  draftImageSeq += 1
-  let url = ''
-  if (typeof URL.createObjectURL === 'function') {
-    try {
-      url = URL.createObjectURL(file)
-    } catch {
-      url = ''
-    }
-  }
-  return {
-    id: `draft-image-${draftImageSeq}`,
-    file,
-    name: typeof file.name === 'string' ? file.name : '',
-    url,
-  }
-}
-
-/** Revoke one draft preview URL (a no-op for the missing-URL fallback). */
-function releaseDraftImage(image) {
-  if (typeof image?.url === 'string' && image.url.startsWith('blob:')) {
-    URL.revokeObjectURL(image.url)
-  }
-}
-
-/**
- * Local copy for a file the intake refused.
- *
- * A refused drop must explain itself: silently ignoring a file is what made the
- * missing image support look like a broken picker. Bytes and pixels are not
- * checked here — the Host owns those limits and its refusal is shown verbatim.
- * @param rejection - `{ reason, name }` from `intakeImages`.
- * @returns the message the composer shows.
- */
-function imageRejectText(rejection) {
-  if (rejection?.reason === 'too-many') {
-    return t('composer.image.tooMany', { count: IMAGE_INTAKE_LIMITS.maxImages })
-  }
-  return t('composer.image.unsupported', { name: rejection?.name ?? '' })
-}
-
-/** Whether a drag carries files, so a session drag keeps its own drop effect. */
-function hasFilePayload(dataTransfer) {
-  if (dataTransfer === null || dataTransfer === undefined) return false
-  if (dataTransfer.types === undefined) return true
-  return Array.from(dataTransfer.types).includes('Files')
-}
-
-/**
- * Write pasted text at the caret after image intake claimed the paste event.
- *
- * The browser's default paste is prevented when the clipboard also held images,
- * so the text half must be written by hand or it would be dropped. The caret is
- * restored on the next frame because React rewrites the textarea's value.
- * @param area - the textarea element.
- * @param text - pasted plain text.
- * @param onChange - draft text setter.
- */
-function insertAtCaret(area, text, onChange) {
-  if (area === null || area === undefined) return
-  const start = area.selectionStart ?? area.value.length
-  const end = area.selectionEnd ?? start
-  onChange(`${area.value.slice(0, start)}${text}${area.value.slice(end)}`)
-  requestAnimationFrame(() => {
-    const at = start + text.length
-    try {
-      area.setSelectionRange(at, at)
-    } catch {}
-  })
-}
-
-/**
  * Draft images plus their preview URLs.
  *
  * Kept as one hook so the ownership rule lives in one place: every `blob:` URL is
@@ -2060,6 +1699,8 @@ function insertAtCaret(area, text, onChange) {
  * @returns draft images, the intake error, and the operations that change them.
  */
 function useDraftImages(sessionId) {
+  const { sessionDraftCache, draftIds } = usePluginRuntime()
+  const { draftImageOf } = draftIds
   const [imageFiles, setImageFiles] = useState(
     () => sessionDraftCache.get(sessionId)?.imageFiles ?? [],
   )
@@ -2077,7 +1718,7 @@ function useDraftImages(sessionId) {
       const next = entry?.imageFiles ?? []
       setImageFiles((prev) => (sameArrayItems(prev, next) ? prev : next))
     })
-  }, [sessionId])
+  }, [sessionId, sessionDraftCache])
 
   // Create and revoke blob: preview URLs strictly inside an effect lifecycle
   // (never in render / useState init) so discarded renders or StrictMode never
@@ -2088,14 +1729,14 @@ function useDraftImages(sessionId) {
     return () => {
       for (const image of created) releaseDraftImage(image)
     }
-  }, [imageFiles])
+  }, [imageFiles, draftImageOf])
 
   const updateFiles = useCallback(
     (next) => {
       setImageFiles(next)
       sessionDraftCache.patch(sessionId, { imageFiles: next })
     },
-    [sessionId],
+    [sessionId, sessionDraftCache],
   )
 
   const addFiles = useCallback(
@@ -2108,7 +1749,7 @@ function useDraftImages(sessionId) {
       if (accepted.length > 0) {
         updateFiles([...filesRef.current, ...accepted.map((entry) => entry.file)])
       }
-      setError(rejected.length > 0 ? imageRejectText(rejected[0]) : '')
+      setError(rejected.length > 0 ? imageRejectText(rejected[0], t) : '')
     },
     [updateFiles],
   )
@@ -2129,67 +1770,6 @@ function useDraftImages(sessionId) {
   return { images, error, setError, addFiles, removeImage, clearImages }
 }
 
-/** Precheck cap for generic attachments; the Host still owns the real budget. */
-const FILE_INTAKE_MAX = 20
-let draftFileSeq = 0
-let draftOwnerSeq = 0
-
-function nextDraftOwnerId() {
-  draftOwnerSeq += 1
-  return `draft-owner-${draftOwnerSeq}`
-}
-
-function createDraftFileEntries(accepted, controllersMap) {
-  return accepted.map((file) => {
-    draftFileSeq += 1
-    const controller = new AbortController()
-    const entry = {
-      id: `draft-file-${draftFileSeq}`,
-      file,
-      name: typeof file.name === 'string' && file.name !== '' ? file.name : 'file',
-      size: Number(file.size) || 0,
-      status: 'uploading',
-      progress: 0,
-      total: Number(file.size) || 0,
-      receiptId: '',
-      error: '',
-      controller,
-    }
-    controllersMap.set(entry.id, controller)
-    return entry
-  })
-}
-
-function abortDraftControllers(controllersMap) {
-  for (const controller of controllersMap.values()) controller.abort()
-  controllersMap.clear()
-}
-
-function toReadyDraftEntry(entry, result) {
-  return {
-    ...entry,
-    status: 'ready',
-    receiptId: result.value.receiptId,
-    progress: result.value.file?.bytes ?? entry.size,
-  }
-}
-
-function readyFileParts(files) {
-  return files
-    .filter((file) => file.status === 'ready')
-    .map((file) => filePart(file.receiptId))
-    .filter((part) => part !== null)
-}
-
-/** Human-readable byte count for a draft file row. */
-function formatFileSize(bytes) {
-  const value = Number(bytes)
-  if (!Number.isFinite(value) || value <= 0) return '0 B'
-  if (value < 1024) return `${value} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KiB`
-  return `${(value / (1024 * 1024)).toFixed(1)} MiB`
-}
-
 /**
  * Draft generic files and their staged Host receipts.
  *
@@ -2202,6 +1782,8 @@ function formatFileSize(bytes) {
  * @returns draft files, upload state, and the operations that change them.
  */
 function useDraftFiles(fileUpload, sessionId) {
+  const { sessionDraftCache, draftIds } = usePluginRuntime()
+  const { nextDraftOwnerId, createDraftFileEntries } = draftIds
   const ownerIdRef = useRef(null)
   if (ownerIdRef.current === null) ownerIdRef.current = nextDraftOwnerId()
   const [files, setFiles] = useState(() => sessionDraftCache.get(sessionId)?.readyFiles ?? [])
@@ -2235,7 +1817,7 @@ function useDraftFiles(fileUpload, sessionId) {
       initialFilesRef.current = null
       sessionDraftCache.detachPending(sessionId, ownerIdRef.current)
     }
-  }, [sessionId])
+  }, [sessionId, sessionDraftCache])
 
   const patch = useCallback((id, changes) => {
     setFiles((previous) =>
@@ -2287,7 +1869,7 @@ function useDraftFiles(fileUpload, sessionId) {
           .catch(() => {})
       }
     },
-    [fileUpload, sessionId, patch],
+    [fileUpload, sessionId, patch, sessionDraftCache],
   )
 
   const addFiles = useCallback(
@@ -2309,7 +1891,7 @@ function useDraftFiles(fileUpload, sessionId) {
       setError(list.length > room ? t('composer.file.tooMany', { count: FILE_INTAKE_MAX }) : '')
       start(entries)
     },
-    [fileUpload, sessionId, start],
+    [fileUpload, sessionId, start, createDraftFileEntries],
   )
 
   const removeFile = useCallback(
@@ -2320,7 +1902,7 @@ function useDraftFiles(fileUpload, sessionId) {
       sessionDraftCache.removeReadyFile(sessionId, id)
       setError('')
     },
-    [sessionId],
+    [sessionId, sessionDraftCache],
   )
 
   const clearFiles = useCallback(() => {
@@ -2339,7 +1921,7 @@ function useDraftFiles(fileUpload, sessionId) {
     awaitingResumeRef.current = true
     initialFilesRef.current = filesRef.current
     addFiles(claimed)
-  }, [addFiles, fileUpload, sessionId])
+  }, [addFiles, fileUpload, sessionId, sessionDraftCache])
   claimRef.current = claimUnowned
 
   // Resume uploads that were aborted when this Session's tile unmounted.
@@ -2359,7 +1941,7 @@ function useDraftFiles(fileUpload, sessionId) {
       pendingOwner: ownerIdRef.current,
       pendingFiles: partitionDraftFiles(files).pendingFiles,
     })
-  }, [files, sessionId])
+  }, [files, sessionId, sessionDraftCache])
 
   const uploading = files.some((file) => file.status === 'uploading') || sharedPendingCount > 0
   const failed = files.find((file) => file.status === 'error')
@@ -2662,18 +2244,6 @@ const fileStyles = {
   },
 }
 
-/** Upload state of one generic-file draft row. */
-function fileMetaText(file) {
-  if (file.status === 'error') return t('composer.file.failed')
-  if (file.status === 'uploading') {
-    return t('composer.file.progress', {
-      loaded: formatFileSize(file.progress),
-      total: formatFileSize(file.total || file.size),
-    })
-  }
-  return formatFileSize(file.size)
-}
-
 /** Generic-file drafts above the composer, each removable on its own. */
 function DraftFileStrip(props) {
   const { files, onRemove } = props
@@ -2686,7 +2256,7 @@ function DraftFileStrip(props) {
         { key: file.id, style: fileStyles.row },
         h(FileIcon, { size: 14 }),
         h('span', { style: fileStyles.name, title: file.name }, file.name),
-        h('span', { style: fileStyles.meta(file.status === 'error') }, fileMetaText(file)),
+        h('span', { style: fileStyles.meta(file.status === 'error') }, fileMetaText(file, t)),
         h(
           'button',
           {
@@ -2757,6 +2327,7 @@ function useCellEscapeStop(enabled, stop, textareaRef, timeoutMs) {
  *   cell-owned draft text.
  */
 function Composer(props) {
+  const { sessionDraftCache } = usePluginRuntime()
   const {
     session,
     sessionId,
@@ -2811,7 +2382,7 @@ function Composer(props) {
       expandedRef.current = value
       setExpanded(value)
     })
-  }, [draftId])
+  }, [draftId, sessionDraftCache])
   const updateExpanded = useCallback(
     (next) => {
       const value = typeof next === 'function' ? next(expandedRef.current) : next
@@ -2819,7 +2390,7 @@ function Composer(props) {
       setExpanded(value)
       sessionDraftCache.patch(draftId, { expanded: value })
     },
-    [draftId],
+    [draftId, sessionDraftCache],
   )
   const [hoverExpand, setHoverExpand] = useState(false)
   const [attachOpen, setAttachOpen] = useState(false)
@@ -3029,6 +2600,7 @@ function Composer(props) {
     updateExpanded,
     readDraftRevision,
     clearSentDraft,
+    sessionDraftCache,
   ])
 
   const stop = useCallback(async () => {
@@ -4543,10 +4115,6 @@ function PendingSeat(props) {
 
 // ---------- single cell: main-draft mirror + per-Session draft persistence ----------
 
-// A draft is saved shortly after typing stops; the delay keeps keystrokes from
-// hitting localStorage on every character while still surviving a quick reload.
-const DRAFT_SAVE_DEBOUNCE_MS = 250
-
 /**
  * Resolve the per-Session input facade from the optional conversation service.
  *
@@ -4704,6 +4272,15 @@ function DraftMirrorBar(props) {
 
 // ---------- single cell: live session events + input ----------
 function CellView(props) {
+  const { draftSync, openQueue } = usePluginRuntime()
+  const {
+    captureDraftRevision,
+    clearDraftIfRevision,
+    notifyDraft,
+    readLiveDraft,
+    saveDraftIfCurrent,
+    subscribeDraft,
+  } = draftSync
   const {
     sessions,
     sessionId,
@@ -4728,8 +4305,6 @@ function CellView(props) {
     setSending(next)
   }, [])
   const [retry, setRetry] = useState(0)
-  const refRef = useRef(null)
-  const openTimerRef = useRef(null)
   const bodyRef = useRef(null)
 
   // Per-Session draft persistence with in-tab revision sync so sibling tiles
@@ -4747,7 +4322,7 @@ function CellView(props) {
     if (pending !== null) {
       saveDraftIfCurrent(draftStorage, pending.sessionId, pending.text, pending.rev)
     }
-  }, [draftStorage])
+  }, [draftStorage, saveDraftIfCurrent])
   useEffect(() => {
     setInputText(sessionId ? readLiveDraft(draftStorage, sessionId) : '')
     setMirrorNotice('')
@@ -4759,7 +4334,7 @@ function CellView(props) {
       unsubscribe()
       flushDraft()
     }
-  }, [sessionId, draftStorage, flushDraft])
+  }, [sessionId, draftStorage, flushDraft, readLiveDraft, subscribeDraft])
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
     // Flush the debounced save when the page hides or unloads, so a refresh
@@ -4786,7 +4361,7 @@ function CellView(props) {
         flushDraft()
       }, DRAFT_SAVE_DEBOUNCE_MS)
     },
-    [sessionId, flushDraft],
+    [sessionId, flushDraft, notifyDraft],
   )
   const readDraftRevision = useCallback(() => captureDraftRevision(sessionId), [sessionId])
   const clearSentDraft = useCallback(
@@ -4800,7 +4375,7 @@ function CellView(props) {
       pendingSaveRef.current = null
       return true
     },
-    [draftStorage, sessionId],
+    [draftStorage, sessionId, clearDraftIfRevision],
   )
 
   // Main-composer mirror: the plain-text draft the native composer holds for
@@ -4855,7 +4430,7 @@ function CellView(props) {
     } else {
       setMirrorNotice(t(failureKey))
     }
-  }, [binding, inputText, getConversation, clearSentDraft, sessionId])
+  }, [binding, inputText, getConversation, clearSentDraft, captureDraftRevision, sessionId])
 
   // Wait until the session appears in the host catalog before retaining.
   const catalogSubscribe = useCallback((cb) => sessions.list.subscribe(cb), [sessions])
@@ -4893,66 +4468,25 @@ function CellView(props) {
   const pending = usePendingInteraction(sessionId)
   const { controls, metaError } = useComposerSeats(remote, binding, sessionId)
 
-  // Retain session once catalogued.
+  // Retain session once catalogued via the per-instance open queue.
   useEffect(() => {
     if (!sessionId || !cataloged) {
       if (!sessionId) {
         setBinding(null)
         setError(null)
       }
-      return
+      return undefined
     }
-    let cancelled = false
-    let reference = null
-    const controller = new AbortController()
-    openTimerRef.current = setTimeout(() => {
-      if (cancelled) return
-      try {
-        controller.abort()
-      } catch {}
-      setError(t('cell.loadError.timeout', { sec: OPEN_TIMEOUT_MS / 1000 }))
-    }, OPEN_TIMEOUT_MS)
-    const finish = () => clearTimeout(openTimerRef.current)
-    // Serialize the history open: concurrent opens leave some unsettled.
-    enqueueOpen(() => {
-      if (cancelled) return Promise.resolve()
-      try {
-        reference = sessions.retain(sessionId, {
-          source: 'controllerOperation',
-          signal: controller.signal,
-        })
-        refRef.current = reference
-        return Promise.resolve(reference.ready).then(
-          (b) => {
-            if (cancelled) return
-            finish()
-            setBinding(b)
-          },
-          (e) => {
-            if (cancelled) return
-            finish()
-            setError(String(e))
-          },
-        )
-      } catch (e) {
-        finish()
-        setError(String(e))
-        return Promise.resolve()
-      }
+    const cancel = openQueue.open(sessions, sessionId, {
+      onReady: (b) => setBinding(b),
+      onError: (message) => setError(message),
+      formatTimeout: (sec) => t('cell.loadError.timeout', { sec }),
     })
     return () => {
-      cancelled = true
-      clearTimeout(openTimerRef.current)
-      try {
-        controller.abort()
-      } catch {}
-      try {
-        refRef.current?.release()
-      } catch {}
-      refRef.current = null
+      cancel()
       setBinding(null)
     }
-  }, [sessionId, cataloged, sessions, retry])
+  }, [sessionId, cataloged, sessions, retry, openQueue])
 
   // Subscribe to the event window.
   const [events, setEvents] = useState([])
@@ -5869,6 +5403,18 @@ function stepReviewState(prev, args) {
 
 // ---------- split grid panel ----------
 function SplitMain(props) {
+  const runtime = usePluginRuntime()
+  const { cellDrafts, sessionDraftCache } = runtime
+  const { pruneDraftSync } = runtime.draftSync
+  const {
+    loadLayout,
+    saveLayout,
+    subscribeGeometry,
+    getGeometry,
+    subscribeMode,
+    getMode,
+    updateMode,
+  } = runtime.layout
   const sessions = props.__sessions
   const workspaces = props.__workspaces
   const fileUpload = props.__fileUpload
@@ -5904,11 +5450,14 @@ function SplitMain(props) {
   const draftGeneration = useRef({})
   const [creation, setCreation] = useState({})
   // Drop a tile's draft identity and supersede any request still in flight.
-  const forgetDraft = useCallback((index) => {
-    draftGeneration.current[index] = (draftGeneration.current[index] ?? 0) + 1
-    cellDrafts.forget(index)
-    setCreation((prev) => (prev[index] ? { ...prev, [index]: { busy: false, error: '' } } : prev))
-  }, [])
+  const forgetDraft = useCallback(
+    (index) => {
+      draftGeneration.current[index] = (draftGeneration.current[index] ?? 0) + 1
+      cellDrafts.forget(index)
+      setCreation((prev) => (prev[index] ? { ...prev, [index]: { busy: false, error: '' } } : prev))
+    },
+    [cellDrafts],
+  )
   // Entering review mode locks the display layout synchronously, so invalidate
   // every in-flight createChat generation immediately via the mode store before
   // any pending promise can resolve and rewrite `cells`.
@@ -5919,13 +5468,13 @@ function SplitMain(props) {
       cellDrafts.forget(index)
     }
     setCreation({})
-  }, [])
+  }, [cellDrafts])
   useEffect(
     () =>
       subscribeMode(() => {
         if (getMode() === 'review') invalidateDrafts()
       }),
-    [invalidateDrafts],
+    [subscribeMode, getMode, invalidateDrafts],
   )
   const [cells, setCells] = useState(() => {
     const s = saved?.cells ?? []
@@ -6001,7 +5550,7 @@ function SplitMain(props) {
         now: Date.now(),
       }),
     )
-  }, [mode, pendingKey, rows, cols, archivedKey, knownKey])
+  }, [mode, pendingKey, rows, cols, archivedKey, knownKey, sessionDraftCache, pruneDraftSync])
   const touchCell = useCallback((cell, index) => {
     const key = slotKeyOf(cell, index)
     if (key === null) return
@@ -6021,7 +5570,7 @@ function SplitMain(props) {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [getMode, updateMode])
   const renderCells = useMemo(() => {
     if (mode === 'review' && reviewState !== null) return computeRenderCells(reviewState)
     return cells
@@ -6091,12 +5640,18 @@ function SplitMain(props) {
   const [colRatios, setColRatios] = useState(() => normalizeRatios(saved?.colRatios, geometry.cols))
   // Row weights, the vertical twin of `colRatios`; same persistence rules.
   const [rowRatios, setRowRatios] = useState(() => normalizeRatios(saved?.rowRatios, geometry.rows))
-  const updateColRatios = useCallback((next) => {
-    if (getMode() !== 'review') setColRatios(next)
-  }, [])
-  const updateRowRatios = useCallback((next) => {
-    if (getMode() !== 'review') setRowRatios(next)
-  }, [])
+  const updateColRatios = useCallback(
+    (next) => {
+      if (getMode() !== 'review') setColRatios(next)
+    },
+    [getMode],
+  )
+  const updateRowRatios = useCallback(
+    (next) => {
+      if (getMode() !== 'review') setRowRatios(next)
+    },
+    [getMode],
+  )
   // Text metrics the size floors are measured in. Read from the live grid so a
   // reader who changed the app's text size gets floors that match it.
   const [metrics, setMetrics] = useState({ fontPx: 15, linePx: 18, headerPx: 36 })
@@ -6281,7 +5836,7 @@ function SplitMain(props) {
       mode,
       inSplit: window.__dswsInSplit ?? false,
     })
-  }, [mode, rows, cols, cells, activeCell, zooms, colRatios, rowRatios])
+  }, [mode, rows, cols, cells, activeCell, zooms, colRatios, rowRatios, saveLayout])
 
   // Drop stale references: a pinned cell whose Session left the catalog empties,
   // and a Workspace cell keeps its scope but lets the dead Session go. Archiving
@@ -6300,7 +5855,7 @@ function SplitMain(props) {
     })
     pruneDraftSync(archived, known)
     setCells((prev) => reconcileCells(prev, known, archived))
-  }, [list, archived, cells, forgetDraft])
+  }, [list, archived, cells, forgetDraft, sessionDraftCache, pruneDraftSync])
 
   // Create a Session only when the reader asks for one. Draft identity is
   // preallocated per tile, so a failed request or a renderer reload retries the
@@ -6351,7 +5906,7 @@ function SplitMain(props) {
           return undefined
         })
     },
-    [cells, activeCell, items, workspaceItems, sessions],
+    [cells, activeCell, items, workspaceItems, sessions, getMode, cellDrafts],
   )
 
   // Tiles butt against each other: no gap, no radius. Each tile draws its own
@@ -7161,6 +6716,7 @@ const limitsRowStyles = {
 
 /** General-settings row: the only place the hard cap above ten is unlocked. */
 function LimitsRow() {
+  const { subscribeLimits, getLimits, updateLimits } = usePluginRuntime().layout
   const limits = useSyncExternalStore(subscribeLimits, getLimits)
   const setMax = (event) => {
     const value = Number(event.target.value)
@@ -7225,30 +6781,31 @@ export const inject = [
 ]
 
 export function apply(ctx) {
-  // Restore split state from the previous page load.
-  const saved = loadLayout()
-  let inSplit = saved?.inSplit ?? false
-  window.__dswsInSplit = inSplit
+  const sessionsRef = ctx.sessions
+  const workspacesRef = ctx.workspaces
+  const fileUploadRef = ctx.fileUpload
+  const uiSessionRef = ctx.uiSession
+  // Per-instance store (see session-status.js): all cells share one upstream
+  // subscription and identity timer, without a module global that HMR can replace.
+  const getSessionStatus = createSessionStatusGetter(ctx, uiSessionRef)
+  const sessionStatus = createSessionStatusStore(getSessionStatus)
+  // Per-instance runtime (see plugin-runtime.js): layout stores, session open
+  // queue, draft caches, and in-tab sync live inside this activation and tear
+  // down cleanly on deactivation or HMR without cross-instance bleed.
+  const runtime = createPluginRuntime({ storage: browserStorage(), sessionStatus })
+  const withRuntime = (child) => h(PluginRuntimeContext.Provider, { value: runtime }, child)
 
-  window.__dswsToggle = () => {
-    inSplit = !inSplit
-    window.__dswsInSplit = inSplit
-    try {
-      ctx.layout.selectPanel(inSplit ? 'split' : null)
-    } catch (_e) {}
-    const cur = loadLayout() ?? {}
-    const start = savedGeometry(cur)
-    const geo = canMutateLayout(getMode())
-      ? fitGeometry(start.rows, start.cols, getLimits().maxCells)
-      : start
-    saveLayout({ ...cur, rows: geo.rows, cols: geo.cols, inSplit })
-  }
+  // Restore split state from the previous page load and bind window bridge with
+  // identity-checked cleanup so overlapping HMR activations cannot clobber each other.
+  const selectPanel = (panel) => ctx.layout.selectPanel(panel)
+  const detachBridge = runtime.attachWindowBridge(
+    typeof window !== 'undefined' ? window : null,
+    selectPanel,
+  )
   ctx.effect(
     () => () => {
-      try {
-        delete window.__dswsToggle
-        delete window.__dswsInSplit
-      } catch (_e) {}
+      detachBridge()
+      runtime.dispose()
     },
     'workspace-split: cleanup',
   )
@@ -7266,11 +6823,16 @@ export function apply(ctx) {
         order: 5,
       },
       function SidebarEntry() {
-        const limits = useSyncExternalStore(subscribeLimits, getLimits)
-        return h(SidebarSplitControl, {
-          maxCells: limits.maxCells,
-          confirmCells: limits.confirmOverCells,
-        })
+        const limits = useSyncExternalStore(
+          runtime.layout.subscribeLimits,
+          runtime.layout.getLimits,
+        )
+        return withRuntime(
+          h(SidebarSplitControl, {
+            maxCells: limits.maxCells,
+            confirmCells: limits.confirmOverCells,
+          }),
+        )
       },
     ),
   )
@@ -7282,7 +6844,9 @@ export function apply(ctx) {
         id: 'workspace-split-btn-hero',
         order: 5,
       },
-      SplitButton,
+      function HeroSplitButton() {
+        return withRuntime(h(SplitButton))
+      },
     ),
   )
 
@@ -7295,18 +6859,12 @@ export function apply(ctx) {
         id: 'workspace-split-limits',
         order: 30,
       },
-      LimitsRow,
+      function SettingsLimitsRow() {
+        return withRuntime(h(LimitsRow))
+      },
     ),
   )
 
-  const sessionsRef = ctx.sessions
-  const workspacesRef = ctx.workspaces
-  const fileUploadRef = ctx.fileUpload
-  const uiSessionRef = ctx.uiSession
-  // Per-instance store (see session-status.js): all cells share one upstream
-  // subscription and identity timer, without a module global that HMR can replace.
-  const getSessionStatus = createSessionStatusGetter(ctx, uiSessionRef)
-  const sessionStatus = createSessionStatusStore(getSessionStatus)
   const uiWorkspaceRef = ctx.uiWorkspace
   // The panel re-selects itself after every native openSession: 'reveal' hands
   // the main slot back to the Conversation, and the unregistered-id throw is
@@ -7343,28 +6901,30 @@ export function apply(ctx) {
         key: 'split',
       },
       function SplitPanel() {
-        return h(
-          SessionStatusContext.Provider,
-          { value: sessionStatus },
-          h(SplitMain, {
-            __sessions: sessionsRef,
-            __workspaces: workspacesRef,
-            __fileUpload: fileUploadRef,
-            __uiSession: uiSessionRef,
-            __uiWorkspace: uiWorkspaceRef,
-            __keepSplit: keepSplit,
-            __stopSequenceMs: stopSequenceMs,
-            __remote: remoteRef,
-            __readBusyEnter: readBusyEnter,
-            __getConversation: getConversation,
-          }),
+        return withRuntime(
+          h(
+            SessionStatusContext.Provider,
+            { value: sessionStatus },
+            h(SplitMain, {
+              __sessions: sessionsRef,
+              __workspaces: workspacesRef,
+              __fileUpload: fileUploadRef,
+              __uiSession: uiSessionRef,
+              __uiWorkspace: uiWorkspaceRef,
+              __keepSplit: keepSplit,
+              __stopSequenceMs: stopSequenceMs,
+              __remote: remoteRef,
+              __readBusyEnter: readBusyEnter,
+              __getConversation: getConversation,
+            }),
+          ),
         )
       },
     ),
   )
 
   // Auto-enter the split panel after the panel row is registered.
-  if (inSplit) {
+  if (runtime.isInSplit()) {
     try {
       ctx.layout.selectPanel('split')
     } catch (_e) {}
@@ -7380,6 +6940,8 @@ if (
   (new URLSearchParams(window.location.search).has('dsws-test') ||
     window.localStorage?.getItem('dsws-test') === '1')
 ) {
+  const testRuntime = createPluginRuntime({ storage: browserStorage() })
+
   /** Header-vs-body zoom probe used by the browser regression only. */
   function ZoomProbe(props) {
     return h(
@@ -7437,7 +6999,13 @@ if (
         root = createRoot(node)
         roots.set(node, root)
       }
-      root.render(h(Component, { ...props, t, lang: 'zh' }))
+      root.render(
+        h(
+          PluginRuntimeContext.Provider,
+          { value: testRuntime },
+          h(Component, { ...props, t, lang: 'zh' }),
+        ),
+      )
     },
     unmount(node) {
       const root = roots.get(node)
@@ -7446,17 +7014,17 @@ if (
         roots.delete(node)
       }
     },
-    resetDraftSync,
-    notifyDraft,
-    getMode,
-    setMode: updateMode,
-    getGeometry,
-    setGeometry: updateGeometry,
-    getLimits,
-    setLimits: updateLimits,
-    draftCacheGet: (id) => sessionDraftCache.get(id),
-    draftCachePatch: (id, changes) => sessionDraftCache.patch(id, changes),
-    draftCacheSize: () => sessionDraftCache.size(),
-    clearDraftCache: () => sessionDraftCache.clearAll(),
+    resetDraftSync: (id) => testRuntime.draftSync.resetDraftSync(id),
+    notifyDraft: (id, text) => testRuntime.draftSync.notifyDraft(id, text),
+    getMode: () => testRuntime.layout.getMode(),
+    setMode: (next) => testRuntime.layout.updateMode(next),
+    getGeometry: () => testRuntime.layout.getGeometry(),
+    setGeometry: (rows, cols) => testRuntime.layout.updateGeometry(rows, cols),
+    getLimits: () => testRuntime.layout.getLimits(),
+    setLimits: (patch) => testRuntime.layout.updateLimits(patch),
+    draftCacheGet: (id) => testRuntime.sessionDraftCache.get(id),
+    draftCachePatch: (id, changes) => testRuntime.sessionDraftCache.patch(id, changes),
+    draftCacheSize: () => testRuntime.sessionDraftCache.size(),
+    clearDraftCache: () => testRuntime.sessionDraftCache.clearAll(),
   }
 }

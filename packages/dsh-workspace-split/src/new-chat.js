@@ -56,6 +56,11 @@ export class CellDrafts {
     })
     return promise
   }
+
+  /** Drop in-flight promise references on plugin deactivation while keeping persisted ids. */
+  dispose() {
+    this.pending.clear()
+  }
 }
 
 /**

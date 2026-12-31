@@ -173,6 +173,14 @@ export function createSessionStatusStore(
     }
   }
 
+  const dispose = () => {
+    listeners.clear()
+    clearPoll()
+    detach()
+    source = undefined
+    misses = 0
+  }
+
   const getSnapshot = () => source?.getSnapshot?.()
-  return { subscribe, getSnapshot }
+  return { subscribe, getSnapshot, dispose }
 }

@@ -265,6 +265,19 @@ function shouldPruneId(id, archived, known) {
   return Boolean(archived?.has?.(id)) || (typeof known?.has === 'function' && !known.has(id))
 }
 
+function countListeners(listeners) {
+  let total = 0
+  for (const set of listeners.values()) total += set.size
+  return total
+}
+
+function clearCacheMaps(store, pendingOwners, revisions, listeners) {
+  store.clear()
+  pendingOwners.clear()
+  revisions.clear()
+  listeners?.clear()
+}
+
 /**
  * Create an isolated in-memory draft cache keyed by Session id.
  * @returns cache API with monotonic revisions, per-owner pending uploads, and pub/sub.
@@ -425,10 +438,8 @@ export function createSessionDraftCache() {
     subscribe,
     prune,
     size: () => store.size,
-    clearAll: () => {
-      store.clear()
-      pendingOwners.clear()
-      revisions.clear()
-    },
+    subscriberCount: () => countListeners(listeners),
+    clearAll: () => clearCacheMaps(store, pendingOwners, revisions),
+    dispose: () => clearCacheMaps(store, pendingOwners, revisions, listeners),
   }
 }
