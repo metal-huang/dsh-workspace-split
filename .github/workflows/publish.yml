@@ -1,7 +1,7 @@
 name: publish
 
-# A plugin version bump on main is the release intent: CI tags that commit,
-# publishes it to npm, and opens a GitHub Release. Pushing v<version> remains
+# A plugin version bump on main is the release intent: CI publishes it to npm,
+# tags that commit, and opens a GitHub Release. Pushing v<version> remains
 # available for recovery. The tag must match the plugin package version.
 #
 # npm publishing uses Trusted Publishing: GitHub's OIDC token proves the
@@ -31,15 +31,15 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The main-branch check compares the versions at event.before and HEAD;
           # tag alignment and recovery also need the existing tags.
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -119,7 +119,7 @@ jobs:
               exit "$npm_status"
             fi
             if [ "$create_tag" = true ] && [ "$already" = true ]; then
-              echo "$version exists on npm but $tag is missing; restore the original tag instead of tagging a new commit." >&2
+              echo "$version exists on npm but $tag is missing; create and push $tag on the published commit (git tag -a $tag -m $tag <sha> && git push origin $tag) to recover the GitHub Release without re-publishing." >&2
               exit 1
             fi
 
@@ -166,9 +166,20 @@ jobs:
         if: steps.version.outputs.release == 'true'
         run: pnpm run check && pnpm run check:pack
 
-      # Create the tag only after the release commit passes its gate. Tags made
-      # with GITHUB_TOKEN do not start another workflow, so this job publishes
-      # directly instead of relying on a recursive tag-triggered run.
+      # Publish to npm BEFORE pushing the Git tag so a failed publish (such as
+      # missing Trusted Publishing setup or a registry outage) never leaves a
+      # dangling tag behind. If npm succeeds and the tag push step fails
+      # transiently, recover by pushing the annotated tag on that exact commit;
+      # the tag-triggered run sees `already == true` and finishes the GitHub
+      # Release without re-publishing.
+      - name: Publish to npm
+        if: steps.version.outputs.release == 'true' && steps.version.outputs.already == 'false'
+        run: npm publish --provenance
+        working-directory: packages/dsh-workspace-split
+
+      # Create the tag only after npm publish succeeds (or was already published).
+      # Tags made with GITHUB_TOKEN do not start another workflow, so this job
+      # creates the GitHub Release directly.
       - name: Tag the version commit
         if: steps.version.outputs.create_tag == 'true'
         env:
@@ -178,13 +189,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag --annotate "$TAG" --message "$TAG" HEAD
           git push origin "refs/tags/$TAG"
-
-      # Retrying after a partial release must not fail on an existing npm
-      # version; the Release step below can still finish the missing half.
-      - name: Publish to npm
-        if: steps.version.outputs.release == 'true' && steps.version.outputs.already == 'false'
-        run: npm publish --provenance
-        working-directory: packages/dsh-workspace-split
 
       - name: Create the GitHub release
         if: steps.version.outputs.release == 'true'
